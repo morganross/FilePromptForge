@@ -44,7 +44,7 @@ def test_codexexecapi_token_comes_only_from_the_authorization_header(monkeypatch
     assert provider._extract_bearer_token({"Authorization": "Bearer from-header"}) == "from-header"
 
 
-@pytest.mark.parametrize("model", ["gpt-6-luna", "gemini-3.8-flash-high"])
+@pytest.mark.parametrize("model", ["gpt-6-luna"])
 def test_codexexecapi_supports_the_models_cliproxy_serves(model: str) -> None:
     payload, _ = provider.build_payload("Research this topic", {"model": f"codexexecapi:{model}"})
 

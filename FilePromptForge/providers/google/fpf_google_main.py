@@ -146,24 +146,54 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
     # NOT for built-in tools like google_search. The model will use google_search
     # when it deems appropriate based on the prompt.
     generation_config = {}
+    is_gemini_4 = model_to_use.startswith("gemini-4-")
     if "max_completion_tokens" in cfg and cfg["max_completion_tokens"] is not None:
         generation_config["maxOutputTokens"] = int(cfg["max_completion_tokens"])
-    
-    if "temperature" in cfg and cfg["temperature"] is not None:
-        generation_config["temperature"] = float(cfg["temperature"])
+        if is_gemini_4:
+            # Google's limit for one ordinary request, thinking included.
+            generation_config["maxOutputTokens"] = min(generation_config["maxOutputTokens"], 65536)
 
-    if "top_p" in cfg and cfg["top_p"] is not None:
-        generation_config["topP"] = float(cfg["top_p"])
+    # Google says to remove temperature and top_p for Gemini 4.
+    if not is_gemini_4:
+        if "temperature" in cfg and cfg["temperature"] is not None:
+            generation_config["temperature"] = float(cfg["temperature"])
+
+        if "top_p" in cfg and cfg["top_p"] is not None:
+            generation_config["topP"] = float(cfg["top_p"])
 
     # Apply reasoning config based on model version
-    if model_to_use.startswith("gemini-3"):
+    if is_gemini_4:
+        # Only Neon and Hydrogen accept xhigh. No Gemini 4 model can turn thinking off.
+        allowed = ["low", "medium", "high"]
+        if model_to_use in ("gemini-4-neon", "gemini-4-hydrogen"):
+            allowed.append("xhigh")
+        tc = {"includeThoughts": True}
+        configured_effort = (cfg.get("reasoning") or {}).get("effort")
+        configured_budget = cfg.get("thinking_budget_tokens")
+        if configured_effort:
+            level = str(configured_effort).lower()
+            if level not in allowed:
+                raise RuntimeError(
+                    f"Unsupported reasoning effort {level!r} for {model_to_use}; allowed: {allowed}"
+                )
+            tc["thinkingLevel"] = level
+        elif configured_budget is not None:
+            if configured_budget < 4000:
+                tc["thinkingLevel"] = "low"
+            elif configured_budget > 12000:
+                tc["thinkingLevel"] = "high"
+            else:
+                tc["thinkingLevel"] = "medium"
+        # With neither set, Google uses the model's own default level.
+        generation_config["thinkingConfig"] = tc
+    elif model_to_use.startswith("gemini-3"):
         # Gemini 3: Use thinkingLevel (cannot use thinkingBudget)
         # Default to high reasoning if not specified, and ensure thoughts are included.
         tc = generation_config.get("thinkingConfig", {})
         
-        # Respect configured effort if present (low/high), default to high
+        # Respect Gemini 3 thinking levels exactly, default to high
         configured_effort = (cfg.get("reasoning") or {}).get("effort")
-        if configured_effort and str(configured_effort).lower() in ("low", "high"):
+        if configured_effort and str(configured_effort).lower() in ("low", "medium", "high"):
             tc["thinkingLevel"] = str(configured_effort).lower()
         else:
             # Map thinking_budget_tokens to thinkingLevel if provided

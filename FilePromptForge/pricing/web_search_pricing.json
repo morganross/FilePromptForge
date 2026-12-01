@@ -28,7 +28,7 @@
     "per_query": {
       "price_per_unit_usd": 0.014,
       "applies_to": ["gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-3-flash-preview", "deep-research-pro-preview-12-2025"],
-      "model_patterns": ["gemini-3*", "deep-research*"],
+      "model_patterns": ["gemini-3*", "gemini-4*", "deep-research*"],
       "notes": "Each individual search query is billed separately. 5,000 free queries/month. Deep Research query count is estimated at 160/task."
     }
   },

@@ -186,17 +186,17 @@ class GeminiMeteringExtractor:
         """
         Determine billing unit based on model version.
         
-        - Gemini 3.x: billed per query executed
+        - Gemini 3.x and 4: billed per query executed
         - Gemini 2.5 and older: billed per grounded prompt
         """
         _log_entry("_get_billing_unit", model=self.model)
         
         model_lower = self.model.lower()
         
-        # Gemini 3.x family
-        if any(x in model_lower for x in ["gemini-3", "gemini3"]):
+        # Gemini 3.x and 4 families
+        if any(x in model_lower for x in ["gemini-3", "gemini3", "gemini-4"]):
             result = "per_query"
-            LOG.info("[METERING-GEMINI] Model %s detected as Gemini 3.x, billing_unit=%s", self.model, result)
+            LOG.info("[METERING-GEMINI] Model %s detected as Gemini 3 or newer, billing_unit=%s", self.model, result)
         else:
             result = "per_grounded_prompt"
             LOG.info("[METERING-GEMINI] Model %s detected as Gemini 2.5 or older, billing_unit=%s", self.model, result)
