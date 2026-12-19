@@ -646,9 +646,11 @@ class MeteringEventBuilder:
                 LOG.info("[METERING-BUILDER] Perplexity search costs are included in authoritative usage.cost, tool_cost=$0 until override")
             
             elif self.provider == "codexexecapi":
-                # CodexExecAPI uses ChatGPT/Codex quota, not ACM API-credit pricing.
-                # Keep usage exact, but leave dollar cost unknown until an explicit pricing policy exists.
-                LOG.info("[METERING-BUILDER] CodexExecAPI web search uses Codex quota; tool cost recorded as unknown")
+                # The proxy runs on a ChatGPT login, which has no charge per search.
+                # The searches are counted above; an unknown cost would mark the whole run's cost incomplete.
+                tool_cost = _quantize(0)
+                LOG.info("[METERING-BUILDER] CodexExecAPI web search: %s searches at no charge",
+                         web_search.get("query_count", 0))
             
             else:
                 LOG.warning("[METERING-BUILDER] Web search used by unknown provider %s — recorded as unknown", self.provider)

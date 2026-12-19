@@ -1,10 +1,9 @@
 """
 CodexExecAPI provider adapter for FPF.
 
-This provider is OpenAI-compatible on the wire, but it routes to the private
-CodexExecAPI facade instead of the public OpenAI API. It preserves FPF's strict
-invariants by returning Codex-derived web-search and reasoning proof in a shape
-that grounding_enforcer already understands.
+This provider sends OpenAI Responses requests to the private CLIProxyAPI instead
+of the public OpenAI API. A Responses answer lists every web search, so FPF can
+count them; the Chat Completions answer it used before left them out.
 """
 
 from __future__ import annotations
@@ -56,11 +55,7 @@ def _resolve_provider_url() -> str:
     base = str(os.getenv("CODEX_EXEC_API_URL") or "").strip().rstrip("/")
     if not base:
         raise RuntimeError("CODEX_EXEC_API_URL is required for CodexExecAPI provider")
-    if base.endswith("/v1/chat/completions"):
-        return base
-    if base.endswith("/v1"):
-        return base + "/chat/completions"
-    return base + "/v1/chat/completions"
+    return base.removesuffix("/v1") + "/v1/responses"
 
 
 def _extract_bearer_token(headers: Optional[Dict[str, Any]]) -> str:
@@ -106,121 +101,44 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
         or cfg.get("reasoning_effort")
         or "medium"
     )
-    web_search_cfg = cfg.get("web_search") if isinstance(cfg.get("web_search"), dict) else {}
-    search_context_size = (
-        web_search_cfg.get("search_context_size")
-        or cfg.get("search_context_size")
-        or "high"
-    )
-
+    # The proxy's Codex login accepts no output limit or temperature, so neither is sent.
     payload: Dict[str, Any] = {
         "model": model_to_use,
-        "messages": [{"role": "user", "content": final_prompt}],
-        "stream": False,
+        "input": [{"role": "user", "content": final_prompt}],
         "tools": [{"type": "web_search"}],
         "tool_choice": "auto",
-        "reasoning_effort": reasoning_effort,
         "reasoning": {"effort": reasoning_effort},
-        "codexexec": {
-            "require_grounding": True,
-            "require_reasoning": True,
-            "grounding_mode": "web_search",
-            "reasoning_effort": reasoning_effort,
-            "search_context_size": search_context_size,
-        },
+        "store": False,
+        "stream": False,
     }
-    if cfg.get("max_completion_tokens") is not None:
-        payload["max_tokens"] = int(cfg["max_completion_tokens"])
-    if cfg.get("temperature") is not None:
-        payload["temperature"] = float(cfg["temperature"])
     return payload, None
 
 
-def _normalize_response(raw_json: Dict[str, Any]) -> Dict[str, Any]:
+def _answer_text(raw_json: Dict[str, Any]) -> str:
+    """Join the answer's messages, leaving out the model's progress notes ("commentary")."""
+    messages = []
+    for item in raw_json.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message" or item.get("phase") == "commentary":
+            continue
+        text = "".join(
+            str(part.get("text") or part.get("refusal") or "")
+            for part in item.get("content") or []
+            if isinstance(part, dict) and part.get("type") in ("output_text", "refusal")
+        )
+        if text:
+            messages.append(text)
+    return "\n\n".join(messages)
+
+
+def _read_response(raw_json: Any) -> Dict[str, Any]:
     if not isinstance(raw_json, dict):
         raise RuntimeError("CodexExecAPI returned non-object JSON")
-    content = parse_response(raw_json)
-    raw_json.setdefault("output_text", content)
-
-    validation = raw_json.get("codexexec_validation")
-    validation = validation if isinstance(validation, dict) else {}
-
-    usage = raw_json.get("usage")
-    if not isinstance(usage, dict):
-        usage = {}
-        raw_json["usage"] = usage
-
-    # Some API responses include usage in alternate fields during rollout.
-    # Keep a conservative fallback search so we can still surface token data
-    # instead of dropping to all-zero meters.
-    for alias in ("usage_tokens", "raw_usage", "usage_stats"):
-        _alt = raw_json.get(alias)
-        if isinstance(_alt, dict) and any(
-            v is not None and str(v).strip() for v in _alt.values()
-        ):
-            usage = _alt
-            raw_json["usage"] = usage
-            break
-
-    details = usage.get("output_tokens_details")
-    if not isinstance(details, dict):
-        details = {}
-        usage["output_tokens_details"] = details
-    completion_details = usage.get("completion_tokens_details")
-    if not isinstance(completion_details, dict):
-        completion_details = {}
-        usage["completion_tokens_details"] = completion_details
-
-    def _to_int(value: Any) -> int:
-        try:
-            return int(value)
-        except Exception:
-            return 0
-
-    reasoning_tokens = max(
-        _to_int(usage.get("reasoning_tokens")),
-        _to_int(details.get("reasoning_tokens")),
-        _to_int(completion_details.get("reasoning_tokens")),
-        _to_int(validation.get("reasoning_output_tokens")),
-        0,
-    )
-    usage["reasoning_tokens"] = reasoning_tokens
-    details["reasoning_tokens"] = reasoning_tokens
-    completion_details["reasoning_tokens"] = reasoning_tokens
-
-    usage["prompt_tokens"] = _to_int(usage.get("prompt_tokens")) or _to_int(usage.get("input_tokens"))
-    usage["completion_tokens"] = _to_int(usage.get("completion_tokens")) or _to_int(usage.get("output_tokens"))
-
-    if (_to_int(usage.get("input_tokens")) <= 0 and _to_int(usage.get("output_tokens")) <= 0 and _to_int(usage.get("total_tokens")) <= 0 and reasoning_tokens > 0):
-        usage["output_tokens"] = reasoning_tokens
-        usage["total_tokens"] = reasoning_tokens
-
-    usage["input_tokens"] = _to_int(usage.get("input_tokens"))
-    usage["output_tokens"] = _to_int(usage.get("output_tokens"))
-    usage["total_tokens"] = max(
-        _to_int(usage.get("total_tokens")),
-        _to_int(usage.get("input_tokens")) + _to_int(usage.get("output_tokens")),
-    )
-
-    output = raw_json.get("output")
-    if not isinstance(output, list):
-        output = []
-        raw_json["output"] = output
-
-    has_web_search_call = any(
-        isinstance(item, dict) and item.get("type") == "web_search_call"
-        for item in output
-    )
-    if validation.get("web_search_queries") and not has_web_search_call:
-        for query in validation.get("web_search_queries") or []:
-            output.insert(0, {"type": "web_search_call", "action": {"type": "search", "query": str(query)}})
-    if not any(isinstance(item, dict) and item.get("type") == "message" for item in output):
-        output.append({"type": "message", "content": [{"type": "output_text", "text": content}]})
-    if "tool_calls" not in raw_json:
-        raw_json["tool_calls"] = [
-            item for item in output
-            if isinstance(item, dict) and item.get("type") == "web_search_call"
-        ]
+    if raw_json.get("error"):
+        raise RuntimeError(f"CodexExecAPI returned an error: {raw_json['error']}")
+    text = _answer_text(raw_json)
+    if not text:
+        raise RuntimeError(f"CodexExecAPI returned no answer text (status: {raw_json.get('status')})")
+    raw_json["output_text"] = text
     return raw_json
 
 
@@ -252,9 +170,9 @@ def execute_and_verify(
             with resp_ctx as resp:
                 raw = resp.read().decode("utf-8")
                 raw_json = json.loads(raw)
-            normalized = _normalize_response(raw_json)
-            verify_helpers.assert_grounding_and_reasoning(normalized, provider=sys.modules[__name__])
-            return normalized
+            response = _read_response(raw_json)
+            verify_helpers.assert_grounding_and_reasoning(response, provider=sys.modules[__name__])
+            return response
         except urllib.error.HTTPError as he:
             try:
                 msg = he.read().decode("utf-8", errors="ignore")
@@ -275,38 +193,10 @@ def execute_and_verify(
 
 
 def parse_response(raw_json: Dict[str, Any]) -> str:
-    if not isinstance(raw_json, dict):
-        return str(raw_json)
-    if isinstance(raw_json.get("output_text"), str):
-        return raw_json["output_text"]
-    choices = raw_json.get("choices")
-    if isinstance(choices, list):
-        for choice in choices:
-            if not isinstance(choice, dict):
-                continue
-            message = choice.get("message")
-            if isinstance(message, dict) and isinstance(message.get("content"), str):
-                return message["content"]
-    return json.dumps(raw_json, indent=2, ensure_ascii=False)
+    return str(raw_json["output_text"])
 
 
 def extract_reasoning(raw_json: Dict[str, Any]) -> Optional[str]:
-    if not isinstance(raw_json, dict):
-        return None
-    usage = raw_json.get("usage") if isinstance(raw_json.get("usage"), dict) else {}
-    details = usage.get("output_tokens_details") if isinstance(usage.get("output_tokens_details"), dict) else {}
-    completion_details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
-    validation = raw_json.get("codexexec_validation") if isinstance(raw_json.get("codexexec_validation"), dict) else {}
-    try:
-        tokens = max(
-            int(usage.get("reasoning_tokens") or 0),
-            int(details.get("reasoning_tokens") or 0),
-            int(completion_details.get("reasoning_tokens") or 0),
-            int(validation.get("reasoning_output_tokens") or 0),
-            int(validation.get("reasoning_present") or 0),
-        )
-    except Exception:
-        tokens = 0
-    if tokens > 0:
-        return f"CodexExec reasoning proof: reasoning_output_tokens={tokens}"
-    return None
+    usage = raw_json.get("usage") or {}
+    tokens = int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
+    return f"CodexExec reasoning proof: reasoning_output_tokens={tokens}" if tokens > 0 else None
