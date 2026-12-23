@@ -1,9 +1,10 @@
 """
 CodexExecAPI provider adapter for FPF.
 
-This provider sends OpenAI Responses requests to the private CLIProxyAPI instead
-of the public OpenAI API. A Responses answer lists every web search, so FPF can
-count them; the Chat Completions answer it used before left them out.
+This provider sends its requests to the private CLIProxyAPI instead of the public
+OpenAI and Anthropic APIs. GPT models use the proxy's Responses address and Claude
+models its Messages address: each answers with every web search listed, so FPF can
+count them. (The proxy's Responses address drops Claude's searches.)
 """
 
 from __future__ import annotations
@@ -18,14 +19,17 @@ import time
 import urllib.error
 import urllib.request
 
+from ..anthropic import fpf_anthropic_main as claude
+
 LOG = logging.getLogger("fpf_codexexecapi_main")
 
 REQUIRES_GROUNDING = True
 REQUIRES_REASONING = True
 # The models the live CLIProxyAPI serves and that pass FPF's grounding and reasoning checks
 # through it. gpt-5.5, gpt-5.4 and gpt-5.4-mini are not served (the proxy sent those requests
-# to api.openai.com); Claude Haiku 5.5 is served but returns no grounding evidence.
+# to api.openai.com).
 SUPPORTED_MODELS = {
+    "claude-haiku-5-5",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -47,7 +51,11 @@ def _normalize_model(model: str) -> str:
     return raw
 
 
-def _resolve_provider_url() -> str:
+def _is_claude(model: Any) -> bool:
+    return str(model or "").startswith("claude-")
+
+
+def _resolve_provider_url(model: str) -> str:
     """The CodexExecAPI address comes only from CODEX_EXEC_API_URL.
 
     fpf_config.yaml provider_urls is not consulted for this provider.
@@ -55,7 +63,7 @@ def _resolve_provider_url() -> str:
     base = str(os.getenv("CODEX_EXEC_API_URL") or "").strip().rstrip("/")
     if not base:
         raise RuntimeError("CODEX_EXEC_API_URL is required for CodexExecAPI provider")
-    return base.removesuffix("/v1") + "/v1/responses"
+    return base.removesuffix("/v1") + ("/v1/messages" if _is_claude(model) else "/v1/responses")
 
 
 def _extract_bearer_token(headers: Optional[Dict[str, Any]]) -> str:
@@ -87,6 +95,10 @@ def _is_transient_error(exc: Exception) -> bool:
 
 def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     model_to_use = _normalize_model(str(cfg.get("model") or ""))
+    if _is_claude(model_to_use):
+        payload, headers = claude.build_payload(prompt, {**cfg, "model": model_to_use})
+        payload.pop("service_tier", None)  # An API-key setting; the proxy uses a Claude login
+        return payload, headers
     request_json = bool(cfg.get("json")) if cfg.get("json") is not None else (bool(cfg.get("json_output")) if cfg.get("json_output") is not None else False)
     final_prompt = prompt
     if request_json:
@@ -151,26 +163,26 @@ def execute_and_verify(
     max_retries: int = 3,
     retry_delay: float = 1.0,
 ) -> Dict[str, Any]:
-    url = _resolve_provider_url()
-    token = _extract_bearer_token(headers)
-    body = json.dumps(payload).encode("utf-8")
-    hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+    url = _resolve_provider_url(payload["model"])
+    hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {_extract_bearer_token(headers)}"}
+    if _is_claude(payload["model"]):
+        hdrs["anthropic-version"] = str((headers or {}).get("anthropic-version") or claude.DEFAULT_VERSION)
     last_error: Optional[Exception] = None
     base_delay_ms = int(retry_delay * 1000)
     max_delay_ms = 30000
 
+    def post(body: Dict[str, Any]) -> Dict[str, Any]:
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, **({} if timeout is None else {"timeout": timeout})) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     for attempt in range(1, max_retries + 1):
         try:
             LOG.info("CodexExecAPI request attempt %d/%d to %s", attempt, max_retries, url)
-            req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
-            if timeout is None:
-                resp_ctx = urllib.request.urlopen(req)
+            if _is_claude(payload["model"]):
+                response = claude.complete_answer(post, payload)
             else:
-                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
-            with resp_ctx as resp:
-                raw = resp.read().decode("utf-8")
-                raw_json = json.loads(raw)
-            response = _read_response(raw_json)
+                response = _read_response(post(payload))
             verify_helpers.assert_grounding_and_reasoning(response, provider=sys.modules[__name__])
             return response
         except urllib.error.HTTPError as he:
@@ -193,10 +205,14 @@ def execute_and_verify(
 
 
 def parse_response(raw_json: Dict[str, Any]) -> str:
+    if _is_claude(raw_json.get("model")):
+        return claude.parse_response(raw_json)
     return str(raw_json["output_text"])
 
 
 def extract_reasoning(raw_json: Dict[str, Any]) -> Optional[str]:
+    if _is_claude(raw_json.get("model")):
+        return claude.extract_reasoning(raw_json)
     usage = raw_json.get("usage") or {}
     tokens = int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
     return f"CodexExec reasoning proof: reasoning_output_tokens={tokens}" if tokens > 0 else None

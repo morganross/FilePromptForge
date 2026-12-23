@@ -8,7 +8,8 @@ Guarantees (non-configurable):
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple, Optional, Any, List
+from typing import Callable, Dict, Tuple, Optional, Any, List
+from urllib.parse import urlsplit
 import sys
 import json
 import logging
@@ -131,7 +132,8 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
             payload[k] = sampling[k]
 
     if model_to_use.startswith(("claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5")):
-        payload["thinking"] = {"type": "adaptive"}
+        # These models leave the thinking text out unless a summary is asked for.
+        payload["thinking"] = {"type": "adaptive", "display": "summarized"}
         payload["service_tier"] = "standard_only"
         for name in ("temperature", "top_p", "top_k"):
             payload.pop(name, None)
@@ -182,51 +184,120 @@ def extract_reasoning(raw_json: Dict) -> Optional[str]:
     if isinstance(thinking, str) and thinking.strip():
         return thinking.strip()
 
-    content = raw_json.get("content")
-    if isinstance(content, list):
-        collected: List[str] = []
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype in ("thinking", "reasoning", "analysis", "redacted_thinking"):
-                t = block.get("thinking") or block.get("text") or block.get("content") or block.get("reason")
-                if isinstance(t, str) and t.strip():
-                    collected.append(t.strip())
-            elif btype == "text":
-                # Treat early text blocks (before tool results) as possible rationale
-                t = block.get("text")
-                if isinstance(t, str) and t.strip():
-                    collected.append(t.strip())
-        if collected:
-            return "\n\n".join(collected)
+    thoughts: List[str] = []
+    texts: List[str] = []
+    for block in raw_json.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype in ("thinking", "reasoning", "analysis", "redacted_thinking"):
+            t = block.get("thinking") or block.get("text") or block.get("content") or block.get("reason")
+            if isinstance(t, str) and t.strip():
+                thoughts.append(t.strip())
+        elif btype == "text":
+            # Used only when the answer holds no thinking text
+            t = block.get("text")
+            if isinstance(t, str) and t.strip():
+                texts.append(t.strip())
+    return "\n\n".join(thoughts or texts) or None
 
-    return None
+
+def _with_links(block: Dict[str, Any]) -> str:
+    """A text block followed by links to the pages Claude cites for it."""
+    text = str(block.get("text") or "")
+    links: List[str] = []
+    for citation in block.get("citations") or []:
+        url = str((citation or {}).get("url") or "").replace("(", "%28").replace(")", "%29")
+        if url:
+            link = f"[{urlsplit(url).netloc.removeprefix('www.') or 'source'}]({url})"
+            if link not in links:
+                links.append(link)
+    if not links:
+        return text
+    body = text.rstrip()
+    return f"{body} ({'; '.join(links)}){text[len(body):]}"
+
+
+def _join_text(blocks: List[Dict[str, Any]], render: Callable[[Dict[str, Any]], str]) -> str:
+    """Join text blocks. Claude starts a new block at every citation, often inside a sentence,
+    so neighbours are joined as they are; only blocks with something between them are set apart."""
+    parts: List[str] = []
+    apart = False
+    for block in blocks:
+        if block.get("type") != "text":
+            apart = bool(parts)
+            continue
+        text = render(block)
+        if text:
+            parts.append(("\n\n" if apart else "") + text)
+            apart = False
+    return "".join(parts).strip()
+
+
+def _answer_text(raw_json: Dict[str, Any]) -> str:
+    """The text Claude wrote after its last search, with its sources as links.
+
+    Text written between searches is a progress note, unless it's longer than what follows."""
+    blocks = [block for block in raw_json.get("content") or [] if isinstance(block, dict)]
+    after_last_search = 0
+    for index, block in enumerate(blocks):
+        if str(block.get("type") or "").endswith(("tool_use", "tool_result")):
+            after_last_search = index + 1
+    plain = _join_text(blocks[after_last_search:], lambda block: str(block.get("text") or ""))
+    if len(plain) < len(_join_text(blocks[:after_last_search], lambda block: str(block.get("text") or ""))):
+        after_last_search = 0
+        plain = _join_text(blocks, lambda block: str(block.get("text") or ""))
+    if plain.startswith(("{", "```json")):
+        return plain  # A JSON answer: a link could break it
+    return _join_text(blocks[after_last_search:], _with_links)
 
 
 def parse_response(raw_json: Dict) -> str:
     if not isinstance(raw_json, dict):
         return str(raw_json)
+    return _answer_text(raw_json)
 
-    content = raw_json.get("content")
-    if isinstance(content, list):
-        text_parts: List[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                t = block.get("text")
-                if isinstance(t, str) and t.strip():
-                    text_parts.append(t.strip())
-        if text_parts:
-            return "\n\n".join(text_parts)
 
-    try:
-        return json.dumps(raw_json, indent=2, ensure_ascii=False)
-    except Exception:
-        return str(raw_json)
+def _add_usage(total: Dict[str, Any], more: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(total)
+    for key, value in more.items():
+        old = result.get(key)
+        if isinstance(value, dict):
+            result[key] = _add_usage(old if isinstance(old, dict) else {}, value)
+        elif isinstance(value, int) and not isinstance(value, bool):
+            result[key] = value + (old if isinstance(old, int) else 0)
+        elif value is not None:
+            result[key] = value
+    return result
+
+
+def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Send the request, and go on while Claude has only paused after many searches ("pause_turn").
+
+    Returns one answer holding every part's content and the sum of their usage."""
+    raw_json = post(payload)
+    while isinstance(raw_json, dict) and raw_json.get("stop_reason") == "pause_turn":
+        content = raw_json.get("content") or []
+        LOG.info("Claude paused after %d content blocks; continuing the same answer", len(content))
+        messages = [*payload["messages"], {"role": "assistant", "content": content}]
+        more = post({**payload, "messages": messages})
+        raw_json = {
+            **more,
+            "content": [*content, *(more.get("content") or [])],
+            "usage": _add_usage(raw_json.get("usage") or {}, more.get("usage") or {}),
+        }
+    if not isinstance(raw_json, dict):
+        raise RuntimeError("Claude returned non-object JSON")
+    if raw_json.get("stop_reason") == "refusal":
+        raise RuntimeError(f"Claude declined the request: {raw_json.get('stop_details') or 'no reason given'}")
+    if not _answer_text(raw_json):
+        raise RuntimeError(f"Claude returned no answer text (stop reason: {raw_json.get('stop_reason')})")
+    if raw_json.get("stop_reason") == "max_tokens":
+        LOG.warning("Claude's answer was cut off at max_tokens=%s", payload.get("max_tokens"))
+    return raw_json
 
 
 def execute_and_verify(provider_url: str, payload: Dict, headers: Optional[Dict], verify_helpers, timeout: Optional[int] = None, max_retries: int = 3, retry_delay: float = 1.0) -> Dict:
-    data = json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json"}
     if headers:
         hdrs.update(headers)
@@ -238,21 +309,19 @@ def execute_and_verify(provider_url: str, payload: Dict, headers: Optional[Dict]
     max_delay_ms = max(base_delay_ms * 4, 120000)  # Max 2 minutes or 4x base delay
     last_error: Optional[Exception] = None
 
+    def post(body: Dict[str, Any]) -> Dict[str, Any]:
+        req = urllib.request.Request(provider_url, data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, **({} if timeout is None else {"timeout": timeout})) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     for attempt in range(1, max_retries + 1):
-        req = urllib.request.Request(provider_url, data=data, headers=hdrs, method="POST")
         try:
             LOG.debug("Anthropic request attempt %d/%d to %s", attempt, max_retries, provider_url)
-            if timeout is None:
-                resp_ctx = urllib.request.urlopen(req)
-            else:
-                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
-            with resp_ctx as resp:
-                raw = resp.read().decode("utf-8")
-                raw_json = json.loads(raw)
-                # Use the actual module object so validation can see extract_reasoning
-                provider_mod = sys.modules.get(__name__) or __import__(__name__)
-                verify_helpers.assert_grounding_and_reasoning(raw_json, provider=provider_mod)
-                return raw_json
+            raw_json = complete_answer(post, payload)
+            # Use the actual module object so validation can see extract_reasoning
+            provider_mod = sys.modules.get(__name__) or __import__(__name__)
+            verify_helpers.assert_grounding_and_reasoning(raw_json, provider=provider_mod)
+            return raw_json
         except urllib.error.HTTPError as he:
             try:
                 msg = he.read().decode("utf-8", errors="ignore")

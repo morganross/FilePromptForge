@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from FilePromptForge.providers.codexexecapi import fpf_codexexecapi_main as provider
@@ -27,10 +29,11 @@ def test_codexexecapi_address_comes_only_from_the_environment(monkeypatch) -> No
 
     monkeypatch.delenv("CODEX_EXEC_API_URL", raising=False)
     with pytest.raises(RuntimeError, match="CODEX_EXEC_API_URL is required"):
-        provider._resolve_provider_url()
+        provider._resolve_provider_url("gpt-6-luna")
 
     monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317")
-    assert provider._resolve_provider_url() == "http://cliproxy.invalid:8317/v1/responses"
+    assert provider._resolve_provider_url("gpt-6-luna") == "http://cliproxy.invalid:8317/v1/responses"
+    assert provider._resolve_provider_url("claude-haiku-5-5") == "http://cliproxy.invalid:8317/v1/messages"
 
 
 def test_codexexecapi_token_comes_only_from_the_authorization_header(monkeypatch) -> None:
@@ -55,8 +58,8 @@ def test_codexexecapi_still_refuses_a_model_it_does_not_list() -> None:
         provider.build_payload("Research this topic", {"model": "gpt-4o"})
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini"])
-def test_codexexecapi_refuses_models_the_proxy_cannot_ground_or_does_not_serve(model: str) -> None:
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini"])
+def test_codexexecapi_refuses_models_that_are_not_offered_through_the_proxy(model: str) -> None:
     with pytest.raises(RuntimeError, match="is not supported"):
         provider.build_payload("Research this topic", {"model": model})
 
@@ -109,3 +112,155 @@ def test_codexexecapi_searches_are_counted_at_no_charge(monkeypatch) -> None:
     assert event["tools"]["web_search"]["tool_call_count"] == 2
     assert float(event["cost"]["tools"]) == 0.0
     assert "tool_cost_unknown" not in event["cost"]["notes"]
+
+
+def _search(url: str = "https://www.example.org/a") -> list[dict]:
+    return [
+        {"type": "server_tool_use", "name": "web_search", "input": {"query": "tritium"}},
+        {"type": "web_search_tool_result", "content": [{"type": "web_search_result", "url": url}]},
+    ]
+
+
+def _cited(text: str, *urls: str) -> dict:
+    return {
+        "type": "text",
+        "text": text,
+        "citations": [{"type": "web_search_result_location", "url": url, "title": "A page"} for url in urls],
+    }
+
+
+def _haiku_answer() -> dict:
+    return {
+        "type": "message",
+        "model": "claude-haiku-5-5",
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "thinking", "thinking": "I should search."},
+            {"type": "text", "text": "Let me look."},
+            *_search(),
+            {"type": "thinking", "thinking": "Enough."},
+            {"type": "text", "text": "# Tritium\n\nStocks are "},
+            _cited("about 25 kg", "https://www.example.org/a", "https://b.org/x_(y)"),
+            {"type": "text", "text": ", mostly in Canada."},
+        ],
+        "usage": {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 300,
+            "cache_read_input_tokens": 90,
+            "output_tokens": 50,
+            "server_tool_use": {"web_search_requests": 1},
+        },
+    }
+
+
+class _Reply:
+    def __init__(self, answer: dict) -> None:
+        self.answer = answer
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return json.dumps(self.answer).encode("utf-8")
+
+
+class _Checks:
+    def assert_grounding_and_reasoning(self, answer: dict, provider) -> None:
+        assert provider.extract_reasoning(answer)
+
+
+def _run_claude(monkeypatch, *answers: dict, cfg: dict | None = None) -> tuple[dict, list[dict]]:
+    sent: list[dict] = []
+    waiting = list(answers)
+
+    def urlopen(request, **_kwargs):
+        sent.append({"url": request.full_url, "headers": dict(request.header_items()), **json.loads(request.data)})
+        return _Reply(waiting.pop(0))
+
+    monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317")
+    monkeypatch.setattr(provider.urllib.request, "urlopen", urlopen)
+    payload, headers = provider.build_payload(
+        "Research this topic",
+        {"model": "claude-haiku-5-5", "max_completion_tokens": 50000, "reasoning": {"effort": "high"}, **(cfg or {})},
+    )
+    answer = provider.execute_and_verify(
+        "", payload, {**(headers or {}), "Authorization": "Bearer token"}, _Checks(), timeout=5
+    )
+    return answer, sent
+
+
+def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkeypatch) -> None:
+    answer, (request,) = _run_claude(monkeypatch, _haiku_answer())
+
+    assert request["url"] == "http://cliproxy.invalid:8317/v1/messages"
+    assert request["headers"]["Authorization"] == "Bearer token"
+    assert request["headers"]["Anthropic-version"] == "2023-06-01"
+    assert request["max_tokens"] == 50000
+    assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert request["output_config"] == {"effort": "high"}
+    assert request["tools"][0]["name"] == "web_search"
+    assert "service_tier" not in request
+    assert provider.extract_reasoning(answer) == "I should search.\n\nEnough."
+
+
+def test_claude_sentences_stay_whole_and_show_their_sources() -> None:
+    assert provider.parse_response(_haiku_answer()) == (
+        "# Tritium\n\nStocks are about 25 kg ([example.org](https://www.example.org/a); "
+        "[b.org](https://b.org/x_%28y%29)), mostly in Canada."
+    )
+
+
+def test_claude_json_answers_get_no_links() -> None:
+    answer = _haiku_answer()
+    answer["content"] = [*_search(), {"type": "text", "text": '{"reason": "'}, _cited("25 kg", "https://a.org"), {"type": "text", "text": '"}'}]
+
+    assert json.loads(provider.parse_response(answer)) == {"reason": "25 kg"}
+
+
+def test_claude_keeps_a_report_that_was_written_before_its_last_search() -> None:
+    answer = _haiku_answer()
+    answer["content"] = [{"type": "text", "text": "The whole report. " * 5}, *_search(), {"type": "text", "text": "Checked."}]
+
+    assert provider.parse_response(answer) == ("The whole report. " * 5) + "\n\nChecked."
+
+
+def test_claude_goes_on_after_a_pause(monkeypatch) -> None:
+    paused = {**_haiku_answer(), "stop_reason": "pause_turn", "content": _haiku_answer()["content"][:4]}
+    answer, requests = _run_claude(monkeypatch, paused, _haiku_answer())
+
+    assert len(requests) == 2
+    assert requests[1]["messages"][1] == {"role": "assistant", "content": paused["content"]}
+    assert answer["stop_reason"] == "end_turn"
+    assert answer["usage"]["server_tool_use"]["web_search_requests"] == 2
+    assert answer["usage"]["output_tokens"] == 100
+    assert provider.parse_response(answer).startswith("# Tritium")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [({"stop_reason": "refusal"}, "declined"), ({"content": []}, "no answer text")],
+)
+def test_claude_answers_without_a_report_fail_with_the_reason(monkeypatch, change: dict, message: str) -> None:
+    with pytest.raises(RuntimeError, match=message):
+        _run_claude(monkeypatch, {**_haiku_answer(), **change})
+
+
+def test_claude_through_the_proxy_is_counted_in_claudes_shape(monkeypatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(provider.__file__).resolve().parents[2]))
+    from metering.event_builder import MeteringEventBuilder
+
+    builder = MeteringEventBuilder(provider="codexexecapi", model="claude-haiku-5-5", run_id="run-1")
+    event = builder.build_event(response=_haiku_answer(), latency_ms=1)
+
+    assert event["provider"] == "codexexecapi"
+    assert event["tools"]["web_search"]["query_count"] == 1
+    assert float(event["cost"]["tools"]) == 0.0
+    assert "tool_cost_unknown" not in event["cost"]["notes"]
+    assert builder._calculate_billable_token_buckets(builder._extract_metering(_haiku_answer())["tokens"])[
+        "billable_input_tokens"
+    ] == 400

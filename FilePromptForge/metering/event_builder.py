@@ -127,6 +127,10 @@ class MeteringEventBuilder:
         
         self.provider = provider.lower()
         self.model = model
+        # The proxy answers Claude models in Anthropic's shape and GPT models in OpenAI's
+        self._answer_shape = (
+            "anthropic" if self.provider == "codexexecapi" and str(model).startswith("claude-") else self.provider
+        )
         self.run_id = run_id
         self.phase = phase
         self.user_uuid = user_uuid
@@ -302,7 +306,7 @@ class MeteringEventBuilder:
         input_components: Dict[str, int] = {"input_tokens": raw_input_tokens}
         output_components: Dict[str, int] = {"output_tokens": raw_output_tokens}
         notes = ["two_bucket_input_output_pricing"]
-        provider = str(self.provider or "").lower()
+        provider = self._answer_shape
 
         def add_input(name: str, value: Any) -> None:
             count = _as_nonnegative_int(value)
@@ -448,14 +452,14 @@ class MeteringEventBuilder:
                          result.get("tokens", {}).get("total", 0))
                 _log_exit("_extract_metering", {"provider": "googledp", "total_tokens": result.get("tokens", {}).get("total", 0)})
                 return result
-            elif self.provider in ("openai", "openaidp", "codexexecapi"):
+            elif self._answer_shape in ("openai", "openaidp", "codexexecapi"):
                 from metering.openai_extractor import extract_openai_metering
                 result = extract_openai_metering(response, self.model)
                 LOG.debug("[METERING-BUILDER] OpenAI extraction complete: tokens=%s",
                          result.get("tokens", {}).get("total", 0))
                 _log_exit("_extract_metering", {"provider": "openai", "total_tokens": result.get("tokens", {}).get("total", 0)})
                 return result
-            elif self.provider == "anthropic":
+            elif self._answer_shape == "anthropic":
                 from metering.anthropic_extractor import extract_anthropic_metering
                 result = extract_anthropic_metering(response, self.model)
                 LOG.debug("[METERING-BUILDER] Anthropic extraction complete: tokens=%s",
@@ -646,7 +650,7 @@ class MeteringEventBuilder:
                 LOG.info("[METERING-BUILDER] Perplexity search costs are included in authoritative usage.cost, tool_cost=$0 until override")
             
             elif self.provider == "codexexecapi":
-                # The proxy runs on a ChatGPT login, which has no charge per search.
+                # The proxy runs on ChatGPT and Claude logins, which have no charge per search.
                 # The searches are counted above; an unknown cost would mark the whole run's cost incomplete.
                 tool_cost = _quantize(0)
                 LOG.info("[METERING-BUILDER] CodexExecAPI web search: %s searches at no charge",
