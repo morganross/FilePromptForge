@@ -202,9 +202,16 @@ def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkey
     assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert request["output_config"] == {"effort": "high"}
     assert [tool["name"] for tool in request["tools"]] == ["web_search", "web_fetch"]
+    assert request["tools"][1]["max_uses"] == 20
     assert "link its web address" in request["system"]
     assert "service_tier" not in request
     assert provider.extract_reasoning(answer) == "I should search.\n\nEnough."
+
+
+def test_a_light_claude_report_opens_fewer_pages(monkeypatch) -> None:
+    _, (light,) = _run_claude(monkeypatch, _haiku_answer(), cfg={"reasoning": {"effort": "medium"}})
+    assert light["tools"][1]["max_uses"] == 8
+    assert provider.build_payload("Judge", {"model": "claude-haiku-5-5", "max_tokens": 4000, "json": True})[0]["tools"][1:] == []
 
 
 def test_claude_sentences_stay_whole_and_show_their_sources() -> None:

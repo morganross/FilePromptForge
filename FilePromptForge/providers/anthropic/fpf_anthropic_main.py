@@ -33,6 +33,9 @@ WEB_FETCH_TOOL = {
     "max_uses": 8,
     "max_content_tokens": 30_000,
 }
+# A brief can name a dozen sources; at 8 pages, four of them stayed unread. Deep reports may open more.
+DEEP_EFFORTS = {"high", "xhigh", "max"}
+DEEP_PAGE_OPENINGS = 20
 SOURCES_NOTE = (
     "When you write a report: open the pages the request names and those your main claims depend "
     "on, instead of relying on search extracts. Name each source where you use it and link its web "
@@ -163,7 +166,10 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
         if effort:
             payload["output_config"] = {"effort": effort}
         if not request_json:
-            payload["tools"].append(dict(WEB_FETCH_TOOL))
+            opener = dict(WEB_FETCH_TOOL)
+            if effort in DEEP_EFFORTS:
+                opener["max_uses"] = DEEP_PAGE_OPENINGS
+            payload["tools"].append(opener)
             payload["system"] = SOURCES_NOTE
 
     # Allow system prompt passthrough when provided
