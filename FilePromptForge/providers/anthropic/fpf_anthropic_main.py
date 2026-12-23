@@ -45,6 +45,11 @@ SOURCES_NOTE = (
 # so thinking gets room of its own: Haiku once thought through 59,000 tokens and wrote nothing.
 CLAUDE_5_THINKING_TOKENS = 64_000
 CLAUDE_5_MAX_OUTPUT_TOKENS = 128_000
+# Sent once when all of it went on research and thinking, so that work isn't lost.
+WRITE_NOW = (
+    "You reached the output limit before writing your answer. Don't research further. Using what you have "
+    "found so far, write the complete answer to the request above now."
+)
 
 
 def _normalize_model(model: str) -> str:
@@ -310,16 +315,45 @@ def _add_usage(total: Dict[str, Any], more: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Send the request, and go on while Claude has only paused after many searches ("pause_turn").
+def _finished_research(content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The content up to its last finished search or page: a cut-off block can't be sent back."""
+    kept = list(content)
+    while kept and not str(kept[-1].get("type") or "").endswith("tool_result"):
+        kept.pop()
+    return kept
 
+
+def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Send the request, and go on when Claude hasn't written its answer yet.
+
+    It pauses after many searches ("pause_turn"), or it reaches the output limit while still
+    researching or thinking; then it is asked once to write from what it has found.
     Returns one answer holding every part's content and the sum of their usage."""
     raw_json = post(payload)
-    while isinstance(raw_json, dict) and raw_json.get("stop_reason") == "pause_turn":
+    asked_to_write = False
+    while isinstance(raw_json, dict):
         content = raw_json.get("content") or []
-        LOG.info("Claude paused after %d content blocks; continuing the same answer", len(content))
-        messages = [*payload["messages"], {"role": "assistant", "content": content}]
-        more = post({**payload, "messages": messages})
+        if raw_json.get("stop_reason") == "pause_turn":
+            LOG.info("Claude paused after %d content blocks; continuing the same answer", len(content))
+            request = {**payload, "messages": [*payload["messages"], {"role": "assistant", "content": content}]}
+        elif raw_json.get("stop_reason") == "max_tokens" and not asked_to_write and content[-1:] and content[-1].get("type") != "text":
+            content = _finished_research(content)
+            if not content:
+                break
+            asked_to_write = True
+            LOG.warning("Claude reached max_tokens=%s before writing; asking it to write from its research", payload.get("max_tokens"))
+            request = {
+                **payload,
+                "tool_choice": {"type": "none"},
+                "messages": [
+                    *payload["messages"],
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": WRITE_NOW},
+                ],
+            }
+        else:
+            break
+        more = post(request)
         raw_json = {
             **more,
             "content": [*content, *(more.get("content") or [])],

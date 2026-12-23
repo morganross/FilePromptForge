@@ -295,12 +295,25 @@ def test_claude_gets_room_to_think_up_to_its_own_limit() -> None:
     assert [limit("claude-haiku-5-5", tokens) for tokens in (16000, 120000)] == [80000, 128000]
 
 
-def test_claude_cut_off_while_thinking_has_no_answer(monkeypatch) -> None:
+def test_claude_cut_off_while_thinking_writes_from_its_research(monkeypatch) -> None:
     notes = {"type": "text", "text": "I'll try both sources before writing."}
     cut_off = {**_haiku_answer(), "stop_reason": "max_tokens"}
+    thinking = {**cut_off, "content": [notes, *_search(), {"type": "thinking", "thinking": "Next"}]}
+    report = {**_haiku_answer(), "content": [{"type": "text", "text": "# The report, longer than the notes before it"}]}
 
+    answer, requests = _run_claude(monkeypatch, thinking, report)
+    assert provider.parse_response(answer) == "# The report, longer than the notes before it"
+    assert [message["role"] for message in requests[1]["messages"]] == ["user", "assistant", "user"]
+    assert requests[1]["messages"][1]["content"] == [notes, *_search()]  # Without the cut-off thought
+    assert requests[1]["tool_choice"] == {"type": "none"}
+    assert requests[1]["tools"] == requests[0]["tools"]
+    assert answer["usage"]["output_tokens"] == 100
+
+    # It is asked once, and only when there is research to write from.
     with pytest.raises(RuntimeError, match="before writing its answer"):
-        _run_claude(monkeypatch, {**cut_off, "content": [notes, *_search(), {"type": "thinking", "thinking": "Next"}]})
+        _run_claude(monkeypatch, thinking, thinking)
+    with pytest.raises(RuntimeError, match="no answer text"):
+        _run_claude(monkeypatch, {**cut_off, "content": [{"type": "thinking", "thinking": "Hm"}]})
 
     # A report that ran out of room is still given back.
     answer, _ = _run_claude(monkeypatch, cut_off)
