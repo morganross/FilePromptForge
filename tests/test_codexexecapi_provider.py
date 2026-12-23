@@ -201,7 +201,8 @@ def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkey
     assert request["max_tokens"] == 50000 + 64000  # The answer's limit and room to think
     assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert request["output_config"] == {"effort": "high"}
-    assert request["tools"][0]["name"] == "web_search"
+    assert [tool["name"] for tool in request["tools"]] == ["web_search", "web_fetch"]
+    assert "link its web address" in request["system"]
     assert "service_tier" not in request
     assert provider.extract_reasoning(answer) == "I should search.\n\nEnough."
 
@@ -246,6 +247,24 @@ def test_claude_goes_on_after_a_pause(monkeypatch) -> None:
 def test_claude_answers_without_a_report_fail_with_the_reason(monkeypatch, change: dict, message: str) -> None:
     with pytest.raises(RuntimeError, match=message):
         _run_claude(monkeypatch, {**_haiku_answer(), **change})
+
+
+def test_pages_claude_opened_are_counted_without_a_charge(monkeypatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(provider.__file__).resolve().parents[2]))
+    from grounding_enforcer import detect_grounding
+    from metering.event_builder import MeteringEventBuilder
+
+    answer = _haiku_answer()
+    answer["usage"]["server_tool_use"] = {"web_search_requests": 0, "web_fetch_requests": 3}
+    event = MeteringEventBuilder(provider="codexexecapi", model="claude-haiku-5-5", run_id="run-1").build_event(
+        response=answer, latency_ms=1
+    )
+
+    assert event["tools"]["web_search"]["open_page_count"] == 3
+    assert float(event["cost"]["tools"]) == 0.0
+    assert detect_grounding({"usage": answer["usage"], "content": []}, "codexexecapi")
 
 
 def test_claude_gets_room_to_think_up_to_its_own_limit() -> None:

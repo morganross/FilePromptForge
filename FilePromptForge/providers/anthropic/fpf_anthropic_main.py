@@ -24,6 +24,20 @@ ALLOWED_PREFIXES = ("claude-",)
 # NO DEFAULT_MODEL - GUI is the only source of truth
 DEFAULT_VERSION = "2023-06-01"
 WEB_SEARCH_TOOL = "web_search_20250305"
+# Lets Claude open a page it found or was given; a search only shows it extracts. There is no
+# charge beyond the tokens read, so the limits keep those in hand. (PDFs don't count towards
+# max_content_tokens.)
+WEB_FETCH_TOOL = {
+    "type": "web_fetch_20250910",
+    "name": "web_fetch",
+    "max_uses": 8,
+    "max_content_tokens": 30_000,
+}
+SOURCES_NOTE = (
+    "When you write a report: open the pages the request names and those your main claims depend "
+    "on, instead of relying on search extracts. Name each source where you use it and link its web "
+    "address. Readers can't see your search tool's index numbers (such as 43-2), so never write them."
+)
 # Claude 5 spends its thinking out of max_tokens. The configured limit is meant for the answer,
 # so thinking gets room of its own: Haiku once thought through 59,000 tokens and wrote nothing.
 CLAUDE_5_THINKING_TOKENS = 64_000
@@ -148,6 +162,9 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
         effort = (cfg.get("reasoning") or {}).get("effort")
         if effort:
             payload["output_config"] = {"effort": effort}
+        if not request_json:
+            payload["tools"].append(dict(WEB_FETCH_TOOL))
+            payload["system"] = SOURCES_NOTE
 
     # Allow system prompt passthrough when provided
     if cfg.get("system"):

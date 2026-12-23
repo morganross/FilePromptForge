@@ -242,7 +242,7 @@ class AnthropicMeteringExtractor:
             "billable_unit": "per_1k_searches",
             "query_count": web_search_requests,
             "tool_call_count": web_search_requests,
-            "open_page_count": 0,
+            "open_page_count": _safe_int(server_tool_use.get("web_fetch_requests")),  # no charge
             "find_in_page_count": 0,
         }
 
