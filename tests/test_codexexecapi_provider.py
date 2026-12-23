@@ -214,6 +214,20 @@ def test_claude_sentences_stay_whole_and_show_their_sources() -> None:
     )
 
 
+def test_claudes_own_link_is_not_repeated() -> None:
+    answer = _haiku_answer()
+    answer["content"] = [
+        *_search(),
+        {"type": "text", "text": "One GW burns 56 kg a year."},
+        _cited("A 3 GW plant burns 170 kg.", "https://a.org/x"),
+        {"type": "text", "text": " ([A review](https://a.org/x)). Next."},
+    ]
+
+    assert provider.parse_response(answer) == (
+        "One GW burns 56 kg a year. A 3 GW plant burns 170 kg. ([A review](https://a.org/x)). Next."
+    )
+
+
 def test_claude_json_answers_get_no_links() -> None:
     answer = _haiku_answer()
     answer["content"] = [*_search(), {"type": "text", "text": '{"reason": "'}, _cited("25 kg", "https://a.org"), {"type": "text", "text": '"}'}]

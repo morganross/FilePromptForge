@@ -227,13 +227,14 @@ def extract_reasoning(raw_json: Dict) -> Optional[str]:
     return "\n\n".join(thoughts or texts) or None
 
 
-def _with_links(block: Dict[str, Any]) -> str:
-    """A text block followed by links to the pages Claude cites for it."""
+def _with_links(block: Dict[str, Any], following: str = "") -> str:
+    """A text block followed by links to the pages Claude cites for it, unless Claude links them next."""
     text = str(block.get("text") or "")
     links: List[str] = []
     for citation in block.get("citations") or []:
-        url = str((citation or {}).get("url") or "").replace("(", "%28").replace(")", "%29")
-        if url:
+        address = str((citation or {}).get("url") or "")
+        url = address.replace("(", "%28").replace(")", "%29")
+        if url and address not in following[:400]:
             link = f"[{urlsplit(url).netloc.removeprefix('www.') or 'source'}]({url})"
             if link not in links:
                 links.append(link)
@@ -243,20 +244,27 @@ def _with_links(block: Dict[str, Any]) -> str:
     return f"{body} ({'; '.join(links)}){text[len(body):]}"
 
 
-def _join_text(blocks: List[Dict[str, Any]], render: Callable[[Dict[str, Any]], str]) -> str:
+def _join_text(blocks: List[Dict[str, Any]], render: Callable[[Dict[str, Any], str], str]) -> str:
     """Join text blocks. Claude starts a new block at every citation, often inside a sentence,
-    so neighbours are joined as they are; only blocks with something between them are set apart."""
-    parts: List[str] = []
+    so neighbours are joined as they are, with a space after a finished sentence. Only blocks
+    with something between them are set apart."""
+    joined = ""
     apart = False
-    for block in blocks:
+    for index, block in enumerate(blocks):
         if block.get("type") != "text":
-            apart = bool(parts)
+            apart = bool(joined)
             continue
-        text = render(block)
+        after = blocks[index + 1] if index + 1 < len(blocks) else {}
+        text = render(block, str(after.get("text") or ""))
         if text:
-            parts.append(("\n\n" if apart else "") + text)
+            sentence_ended = joined.endswith((".", "!", "?")) and text[0].isalpha()
+            joined += ("\n\n" if apart else " " if sentence_ended else "") + text
             apart = False
-    return "".join(parts).strip()
+    return joined.strip()
+
+
+def _as_written(block: Dict[str, Any], _following: str) -> str:
+    return str(block.get("text") or "")
 
 
 def _answer_text(raw_json: Dict[str, Any]) -> str:
@@ -268,10 +276,10 @@ def _answer_text(raw_json: Dict[str, Any]) -> str:
     for index, block in enumerate(blocks):
         if str(block.get("type") or "").endswith(("tool_use", "tool_result")):
             after_last_search = index + 1
-    plain = _join_text(blocks[after_last_search:], lambda block: str(block.get("text") or ""))
-    if len(plain) < len(_join_text(blocks[:after_last_search], lambda block: str(block.get("text") or ""))):
+    plain = _join_text(blocks[after_last_search:], _as_written)
+    if len(plain) < len(_join_text(blocks[:after_last_search], _as_written)):
         after_last_search = 0
-        plain = _join_text(blocks, lambda block: str(block.get("text") or ""))
+        plain = _join_text(blocks, _as_written)
     if plain.startswith(("{", "```json")):
         return plain  # A JSON answer: a link could break it
     return _join_text(blocks[after_last_search:], _with_links)
