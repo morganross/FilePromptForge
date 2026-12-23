@@ -198,7 +198,7 @@ def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkey
     assert request["url"] == "http://cliproxy.invalid:8317/v1/messages"
     assert request["headers"]["Authorization"] == "Bearer token"
     assert request["headers"]["Anthropic-version"] == "2023-06-01"
-    assert request["max_tokens"] == 50000
+    assert request["max_tokens"] == 50000 + 64000  # The answer's limit and room to think
     assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert request["output_config"] == {"effort": "high"}
     assert request["tools"][0]["name"] == "web_search"
@@ -246,6 +246,25 @@ def test_claude_goes_on_after_a_pause(monkeypatch) -> None:
 def test_claude_answers_without_a_report_fail_with_the_reason(monkeypatch, change: dict, message: str) -> None:
     with pytest.raises(RuntimeError, match=message):
         _run_claude(monkeypatch, {**_haiku_answer(), **change})
+
+
+def test_claude_gets_room_to_think_up_to_its_own_limit() -> None:
+    def limit(model: str, tokens: int) -> int:
+        return provider.build_payload("Judge this", {"model": model, "max_completion_tokens": tokens})[0]["max_tokens"]
+
+    assert [limit("claude-haiku-5-5", tokens) for tokens in (16000, 120000)] == [80000, 128000]
+
+
+def test_claude_cut_off_while_thinking_has_no_answer(monkeypatch) -> None:
+    notes = {"type": "text", "text": "I'll try both sources before writing."}
+    cut_off = {**_haiku_answer(), "stop_reason": "max_tokens"}
+
+    with pytest.raises(RuntimeError, match="before writing its answer"):
+        _run_claude(monkeypatch, {**cut_off, "content": [notes, *_search(), {"type": "thinking", "thinking": "Next"}]})
+
+    # A report that ran out of room is still given back.
+    answer, _ = _run_claude(monkeypatch, cut_off)
+    assert provider.parse_response(answer).startswith("# Tritium")
 
 
 def test_claude_through_the_proxy_is_counted_in_claudes_shape(monkeypatch) -> None:

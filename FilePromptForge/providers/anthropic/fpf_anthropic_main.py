@@ -24,6 +24,10 @@ ALLOWED_PREFIXES = ("claude-",)
 # NO DEFAULT_MODEL - GUI is the only source of truth
 DEFAULT_VERSION = "2023-06-01"
 WEB_SEARCH_TOOL = "web_search_20250305"
+# Claude 5 spends its thinking out of max_tokens. The configured limit is meant for the answer,
+# so thinking gets room of its own: Haiku once thought through 59,000 tokens and wrote nothing.
+CLAUDE_5_THINKING_TOKENS = 64_000
+CLAUDE_5_MAX_OUTPUT_TOKENS = 128_000
 
 
 def _normalize_model(model: str) -> str:
@@ -135,6 +139,10 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
         # These models leave the thinking text out unless a summary is asked for.
         payload["thinking"] = {"type": "adaptive", "display": "summarized"}
         payload["service_tier"] = "standard_only"
+        payload["max_tokens"] = max(
+            payload["max_tokens"],
+            min(payload["max_tokens"] + CLAUDE_5_THINKING_TOKENS, CLAUDE_5_MAX_OUTPUT_TOKENS),
+        )
         for name in ("temperature", "top_p", "top_k"):
             payload.pop(name, None)
         effort = (cfg.get("reasoning") or {}).get("effort")
@@ -293,6 +301,9 @@ def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: D
     if not _answer_text(raw_json):
         raise RuntimeError(f"Claude returned no answer text (stop reason: {raw_json.get('stop_reason')})")
     if raw_json.get("stop_reason") == "max_tokens":
+        if raw_json["content"][-1].get("type") != "text":
+            # Still thinking or searching: any text so far is progress notes, not the answer.
+            raise RuntimeError(f"Claude reached max_tokens={payload.get('max_tokens')} before writing its answer")
         LOG.warning("Claude's answer was cut off at max_tokens=%s", payload.get("max_tokens"))
     return raw_json
 
