@@ -210,8 +210,25 @@ def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkey
 
 def test_a_light_claude_report_opens_fewer_pages(monkeypatch) -> None:
     _, (light,) = _run_claude(monkeypatch, _haiku_answer(), cfg={"reasoning": {"effort": "medium"}})
-    assert light["tools"][1]["max_uses"] == 8
+    assert light["tools"][1]["max_uses"] == 16
     assert provider.build_payload("Judge", {"model": "claude-haiku-5-5", "max_tokens": 4000, "json": True})[0]["tools"][1:] == []
+
+
+def test_claude_gets_an_address_for_each_doi_the_request_names() -> None:
+    brief = (
+        "Meschini et al., DOI 10.1088/1741-4326/acf3fc. BABY, DOIs 10.1088/1741-4326/ada2ab and "
+        "10.1088/1741-4326/ae6f31. Again: 10.1088/1741-4326/acf3fc; Clark (https://doi.org/10.1017/S002237782500039X)."
+    )
+    cfg = {"model": "claude-haiku-5-5", "max_tokens": 4000}
+    request, links = provider.build_payload(brief, cfg)[0]["messages"][0]["content"]
+    assert request["text"] == brief
+    assert links["text"].splitlines()[1:] == [
+        "https://doi.org/10.1088/1741-4326/acf3fc",
+        "https://doi.org/10.1088/1741-4326/ada2ab",
+        "https://doi.org/10.1088/1741-4326/ae6f31",
+    ]
+    assert len(provider.build_payload("No papers", cfg)[0]["messages"][0]["content"]) == 1
+    assert len(provider.build_payload(brief, {**cfg, "json": True})[0]["messages"][0]["content"]) == 1
 
 
 def test_claude_sentences_stay_whole_and_show_their_sources() -> None:

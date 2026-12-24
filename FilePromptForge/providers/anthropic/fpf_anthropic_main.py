@@ -14,6 +14,7 @@ import sys
 import json
 import logging
 import random
+import re
 import time
 import urllib.request
 import urllib.error
@@ -26,16 +27,22 @@ DEFAULT_VERSION = "2023-06-01"
 WEB_SEARCH_TOOL = "web_search_20250305"
 # Lets Claude open a page it found or was given; a search only shows it extracts. There is no
 # charge beyond the tokens read, so the limits keep those in hand. (PDFs don't count towards
-# max_content_tokens.)
+# max_content_tokens.) At 30,000 tokens a page, most journal papers were cut before their tables.
 WEB_FETCH_TOOL = {
     "type": "web_fetch_20250910",
     "name": "web_fetch",
-    "max_uses": 8,
-    "max_content_tokens": 30_000,
+    "max_uses": 16,
+    "max_content_tokens": 60_000,
 }
-# A brief can name a dozen sources; at 8 pages, four of them stayed unread. Deep reports may open more.
+# A brief can name a dozen sources, and a page that fails to open counts too. Deep reports may open more.
 DEEP_EFFORTS = {"high", "xhigh", "max"}
 DEEP_PAGE_OPENINGS = 20
+# The tool refuses any address that isn't written out in the request or a search result, so a paper
+# named only by its DOI needs one.
+_DOI = re.compile(r"\b10\.\d{4,9}/[^\s,;<>\"'()\]]+")
+_LINK = re.compile(r"https?://[^\s<>\"'\])]+")
+DOI_LINKS_NOTE = "You can open the sources this request names by DOI at these addresses:"
+MAX_DOI_LINKS = 30
 SOURCES_NOTE = (
     "When you write a report: open the pages the request names and those your main claims depend "
     "on, instead of relying on search extracts. Name each source where you use it and link its web "
@@ -55,6 +62,13 @@ WRITE_NOW = (
 def _normalize_model(model: str) -> str:
     raw = model or ""
     return raw.split(":", 1)[0]
+
+
+def _doi_links(prompt: str) -> List[str]:
+    """An address for each DOI the prompt gives without one, in order."""
+    links = " ".join(_LINK.findall(prompt))
+    dois = dict.fromkeys(match.group(0).rstrip(".,;:") for match in _DOI.finditer(prompt))
+    return [f"https://doi.org/{doi}" for doi in dois if doi not in links][:MAX_DOI_LINKS]
 
 
 def _translate_sampling(cfg: Dict) -> Dict[str, Any]:
@@ -175,6 +189,8 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
             if effort in DEEP_EFFORTS:
                 opener["max_uses"] = DEEP_PAGE_OPENINGS
             payload["tools"].append(opener)
+            if links := _doi_links(prompt):
+                messages[0]["content"].append({"type": "text", "text": "\n".join([DOI_LINKS_NOTE, *links])})
             payload["system"] = SOURCES_NOTE
 
     # Allow system prompt passthrough when provided
