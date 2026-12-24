@@ -367,9 +367,10 @@ class MeteringEventBuilder:
         self,
         input_tokens: int,
         output_tokens: int,
+        prompt_size: int,
     ) -> tuple[Decimal, Decimal, Decimal]:
         """
-        Calculate token costs.
+        Calculate token costs. prompt_size, the largest single prompt sent, decides the tariff.
         
         Returns:
             (input_cost, output_cost, total_token_cost) - all 6 decimal places
@@ -387,7 +388,7 @@ class MeteringEventBuilder:
         # Long-prompt tariffs apply to the entire request, including its output.
         # Keep ACM's established input/output bucket accounting.
         for tier in (rec.get("metadata") or {}).get("pricing_tiers") or []:
-            if input_tokens >= tier["minimum_input_tokens"]:
+            if prompt_size >= tier["minimum_input_tokens"]:
                 rec = {**rec, **tier}
         input_price = rec.get("input_price_per_million_usd")
         output_price = rec.get("output_price_per_million_usd")
@@ -575,6 +576,7 @@ class MeteringEventBuilder:
         input_cost, output_cost, token_cost = self._calculate_token_cost(
             billable_input_tokens,
             billable_output_tokens,
+            _as_nonnegative_int(provider_specific.get("largest_call_input_tokens")) or billable_input_tokens,
         )
         reasoning_tokens = (
             _as_nonnegative_int(provider_specific.get("reasoning_tokens"))

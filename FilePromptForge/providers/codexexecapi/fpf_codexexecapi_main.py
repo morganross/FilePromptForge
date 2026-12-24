@@ -4,7 +4,9 @@ CodexExecAPI provider adapter for FPF.
 This provider sends its requests to the private CLIProxyAPI instead of the public
 OpenAI and Anthropic APIs. GPT models use the proxy's Responses address and Claude
 models its Messages address: each answers with every web search listed, so FPF can
-count them. (The proxy's Responses address drops Claude's searches.)
+count them. (The proxy's Responses address drops Claude's searches.) Grok runs on a
+Cursor plan behind the proxy and uses its chat address, the only one that keeps the
+list of searches our Cursor connector adds to the answer.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ SUPPORTED_MODELS = {
     "gpt-5.6-terra",
     "gpt-5.6-luna",
     "gpt-6-luna",
+    "grok-4.7-high",
 }
 
 
@@ -55,6 +58,10 @@ def _is_claude(model: Any) -> bool:
     return str(model or "").startswith("claude-")
 
 
+def _is_grok(model: Any) -> bool:
+    return str(model or "").startswith("grok-")
+
+
 def _resolve_provider_url(model: str) -> str:
     """The CodexExecAPI address comes only from CODEX_EXEC_API_URL.
 
@@ -63,7 +70,8 @@ def _resolve_provider_url(model: str) -> str:
     base = str(os.getenv("CODEX_EXEC_API_URL") or "").strip().rstrip("/")
     if not base:
         raise RuntimeError("CODEX_EXEC_API_URL is required for CodexExecAPI provider")
-    return base.removesuffix("/v1") + ("/v1/messages" if _is_claude(model) else "/v1/responses")
+    path = "/v1/messages" if _is_claude(model) else "/v1/chat/completions" if _is_grok(model) else "/v1/responses"
+    return base.removesuffix("/v1") + path
 
 
 def _extract_bearer_token(headers: Optional[Dict[str, Any]]) -> str:
@@ -108,6 +116,15 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
             + prompt
         )
 
+    if _is_grok(model_to_use):
+        # The model's name sets its effort. Cursor takes no output limit or temperature.
+        return {
+            "model": model_to_use,
+            "messages": [{"role": "user", "content": final_prompt}],
+            "tools": [{"type": "web_search"}],
+            "stream": False,
+        }, None
+
     reasoning_effort = (
         (cfg.get("reasoning") or {}).get("effort")
         or cfg.get("reasoning_effort")
@@ -124,6 +141,31 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
         "stream": False,
     }
     return payload, None
+
+
+def _from_chat(raw_json: Dict[str, Any]) -> Dict[str, Any]:
+    """Grok's chat answer in the Responses shape FPF reads: its searches, then its text."""
+    if not isinstance(raw_json, dict) or not raw_json.get("choices"):
+        return raw_json
+    usage = raw_json.get("usage") or {}
+    text = str((raw_json["choices"][0].get("message") or {}).get("content") or "")
+    return {
+        "id": raw_json.get("id"),
+        "model": raw_json.get("model"),
+        "status": "completed",
+        "output": [
+            *(raw_json.get("web_search_calls") or []),
+            {"type": "message", "content": [{"type": "output_text", "text": text}]},
+        ],
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens"),
+            "output_tokens": usage.get("completion_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "input_tokens_details": usage.get("prompt_tokens_details") or {},
+            "output_tokens_details": usage.get("completion_tokens_details") or {},
+            "largest_call_input_tokens": usage.get("largest_call_prompt_tokens"),
+        },
+    }
 
 
 def _answer_text(raw_json: Dict[str, Any]) -> str:
@@ -182,7 +224,7 @@ def execute_and_verify(
             if _is_claude(payload["model"]):
                 response = claude.complete_answer(post, payload)
             else:
-                response = _read_response(post(payload))
+                response = _read_response(_from_chat(post(payload)))
             verify_helpers.assert_grounding_and_reasoning(response, provider=sys.modules[__name__])
             return response
         except urllib.error.HTTPError as he:

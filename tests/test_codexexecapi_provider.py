@@ -34,6 +34,7 @@ def test_codexexecapi_address_comes_only_from_the_environment(monkeypatch) -> No
     monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317")
     assert provider._resolve_provider_url("gpt-6-luna") == "http://cliproxy.invalid:8317/v1/responses"
     assert provider._resolve_provider_url("claude-haiku-5-5") == "http://cliproxy.invalid:8317/v1/messages"
+    assert provider._resolve_provider_url("grok-4.7-high") == "http://cliproxy.invalid:8317/v1/chat/completions"
 
 
 def test_codexexecapi_token_comes_only_from_the_authorization_header(monkeypatch) -> None:
@@ -112,6 +113,64 @@ def test_codexexecapi_searches_are_counted_at_no_charge(monkeypatch) -> None:
     assert event["tools"]["web_search"]["tool_call_count"] == 2
     assert float(event["cost"]["tools"]) == 0.0
     assert "tool_cost_unknown" not in event["cost"]["notes"]
+
+
+def _grok_answer(largest_call: int = 30_000) -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "model": "grok-4.7-high",
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "A cited report."}}],
+        "usage": {
+            "prompt_tokens": 250_000,
+            "completion_tokens": 1000,
+            "total_tokens": 251_000,
+            "prompt_tokens_details": {"cached_tokens": 200_000},
+            "completion_tokens_details": {"reasoning_tokens": 400},
+            "largest_call_prompt_tokens": largest_call,
+        },
+        "web_search_calls": [
+            {"type": "web_search_call", "status": "completed", "action": {"type": "search", "query": "tritium", "sources": []}},
+            {"type": "web_search_call", "status": "completed", "action": {"type": "open_page", "url": "https://example.org"}},
+        ],
+    }
+
+
+def test_grok_is_asked_to_search_through_the_chat_address() -> None:
+    payload, _ = provider.build_payload("Research this", {"model": "codexexecapi:grok-4.7-high", "reasoning_effort": "low"})
+
+    assert payload == {
+        "model": "grok-4.7-high",
+        "messages": [{"role": "user", "content": "Research this"}],
+        "tools": [{"type": "web_search"}],
+        "stream": False,
+    }
+
+
+@pytest.mark.parametrize(("largest_call", "price"), [(30_000, 2.0), (210_000, 4.0)])
+def test_grok_searches_reasoning_and_price_are_read_from_its_answer(monkeypatch, largest_call: int, price: float) -> None:
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(provider.__file__).resolve().parents[2]))
+    from metering.event_builder import MeteringEventBuilder
+
+    response = provider._read_response(provider._from_chat(_grok_answer(largest_call)))
+    assert provider.parse_response(response) == "A cited report."
+    assert provider.extract_reasoning(response).endswith("reasoning_output_tokens=400")
+
+    builder = MeteringEventBuilder(provider="codexexecapi", model="grok-4.7-high", run_id="run-1")
+    builder._pricing_data = [{
+        "model": "codexexecapi/grok-4.7-high",
+        "input_price_per_million_usd": 2.0,
+        "output_price_per_million_usd": 6.0,
+        "metadata": {"pricing_tiers": [
+            {"minimum_input_tokens": 200_000, "input_price_per_million_usd": 4.0, "output_price_per_million_usd": 12.0},
+        ]},
+    }]
+    event = builder.build_event(response=response, latency_ms=1)
+    assert event["tools"]["web_search"]["query_count"] == 1
+    assert event["tools"]["web_search"]["open_page_count"] == 1
+    # The answer sums several calls; only the largest prompt decides whether the long-prompt price applies.
+    assert float(event["cost"]["total"]) == pytest.approx(0.25 * price + 0.001 * price * 3)
 
 
 def _search(url: str = "https://www.example.org/a") -> list[dict]:
