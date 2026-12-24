@@ -41,7 +41,11 @@ DEEP_PAGE_OPENINGS = 20
 # named only by its DOI needs one.
 _DOI = re.compile(r"\b10\.\d{4,9}/[^\s,;<>\"'()\]]+")
 _LINK = re.compile(r"https?://[^\s<>\"'\])]+")
-DOI_LINKS_NOTE = "You can open the sources this request names by DOI at these addresses:"
+# Opened all at once, some answer too_many_requests; left there, the paper goes unread.
+DOI_LINKS_NOTE = (
+    "You can open the sources this request names by DOI at the addresses below. If one answers "
+    "too_many_requests, open it again in your next step."
+)
 MAX_DOI_LINKS = 30
 SOURCES_NOTE = (
     "When you write a report: open the pages the request names and those your main claims depend "

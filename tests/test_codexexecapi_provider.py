@@ -222,6 +222,7 @@ def test_claude_gets_an_address_for_each_doi_the_request_names() -> None:
     cfg = {"model": "claude-haiku-5-5", "max_tokens": 4000}
     request, links = provider.build_payload(brief, cfg)[0]["messages"][0]["content"]
     assert request["text"] == brief
+    assert "open it again" in links["text"].splitlines()[0]
     assert links["text"].splitlines()[1:] == [
         "https://doi.org/10.1088/1741-4326/acf3fc",
         "https://doi.org/10.1088/1741-4326/ada2ab",
