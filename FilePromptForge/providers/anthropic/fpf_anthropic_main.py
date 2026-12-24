@@ -8,8 +8,9 @@ Guarantees (non-configurable):
 """
 
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, Tuple, Optional, Any, List
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import sys
 import json
 import logging
@@ -38,15 +39,13 @@ WEB_FETCH_TOOL = {
 DEEP_EFFORTS = {"high", "xhigh", "max"}
 DEEP_PAGE_OPENINGS = 20
 # The tool refuses any address that isn't written out in the request or a search result, so a paper
-# named only by its DOI needs one.
+# named only by its DOI needs one. It has to be the publisher's: at doi.org's own address, four of a
+# brief's nine papers were refused with too_many_requests every time.
 _DOI = re.compile(r"\b10\.\d{4,9}/[^\s,;<>\"'()\]]+")
 _LINK = re.compile(r"https?://[^\s<>\"'\])]+")
-# Opened all at once, some answer too_many_requests; left there, the paper goes unread.
-DOI_LINKS_NOTE = (
-    "You can open the sources this request names by DOI at the addresses below. If one answers "
-    "too_many_requests, open it again in your next step."
-)
+DOI_LINKS_NOTE = "You can open the sources this request names by DOI at these addresses:"
 MAX_DOI_LINKS = 30
+DOI_LOOKUP_SECONDS = 5
 SOURCES_NOTE = (
     "When you write a report: open the pages the request names and those your main claims depend "
     "on, instead of relying on search extracts. Name each source where you use it and link its web "
@@ -75,11 +74,29 @@ def _normalize_model(model: str) -> str:
     return raw.split(":", 1)[0]
 
 
+def _registered_address(doi: str) -> str:
+    """The publisher's page a DOI leads to, from doi.org's own lookup, or doi.org's address without an answer."""
+    lookup = urllib.request.Request(
+        f"https://doi.org/api/handles/{quote(doi, safe='/')}?type=URL", headers={"User-Agent": "FilePromptForge"}
+    )
+    try:
+        with urllib.request.urlopen(lookup, timeout=DOI_LOOKUP_SECONDS) as answer:
+            values = json.loads(answer.read().decode("utf-8")).get("values") or []
+        address = next(str(value["data"]["value"]) for value in values if value.get("type") == "URL")
+        if _LINK.fullmatch(address):
+            return address
+    except Exception as exc:
+        LOG.info("No publisher's address for DOI %s: %s", doi, exc)
+    return f"https://doi.org/{doi}"
+
+
 def _doi_links(prompt: str) -> List[str]:
     """An address for each DOI the prompt gives without one, in order."""
     links = " ".join(_LINK.findall(prompt))
     dois = dict.fromkeys(match.group(0).rstrip(".,;:") for match in _DOI.finditer(prompt))
-    return [f"https://doi.org/{doi}" for doi in dois if doi not in links][:MAX_DOI_LINKS]
+    unlinked = [doi for doi in dois if doi not in links][:MAX_DOI_LINKS]
+    with ThreadPoolExecutor(3) as pool:
+        return list(pool.map(_registered_address, unlinked))
 
 
 def _translate_sampling(cfg: Dict) -> Dict[str, Any]:

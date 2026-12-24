@@ -214,7 +214,14 @@ def test_a_light_claude_report_opens_fewer_pages(monkeypatch) -> None:
     assert provider.build_payload("Judge", {"model": "claude-haiku-5-5", "max_tokens": 4000, "json": True})[0]["tools"][1:] == []
 
 
-def test_claude_gets_an_address_for_each_doi_the_request_names() -> None:
+def test_claude_gets_an_address_for_each_doi_the_request_names(monkeypatch) -> None:
+    def lookup(request, **_kwargs):
+        if "ada2ab" in request.full_url:
+            raise OSError("no answer")
+        doi = request.full_url.removeprefix("https://doi.org/api/handles/").removesuffix("?type=URL")
+        return _Reply({"values": [{"type": "URL", "data": {"value": f"https://iopscience.iop.org/article/{doi}"}}]})
+
+    monkeypatch.setattr(provider.urllib.request, "urlopen", lookup)
     brief = (
         "Meschini et al., DOI 10.1088/1741-4326/acf3fc. BABY, DOIs 10.1088/1741-4326/ada2ab and "
         "10.1088/1741-4326/ae6f31. Again: 10.1088/1741-4326/acf3fc; Clark (https://doi.org/10.1017/S002237782500039X)."
@@ -222,11 +229,10 @@ def test_claude_gets_an_address_for_each_doi_the_request_names() -> None:
     cfg = {"model": "claude-haiku-5-5", "max_tokens": 4000}
     request, links = provider.build_payload(brief, cfg)[0]["messages"][0]["content"]
     assert request["text"] == brief
-    assert "open it again" in links["text"].splitlines()[0]
     assert links["text"].splitlines()[1:] == [
-        "https://doi.org/10.1088/1741-4326/acf3fc",
+        "https://iopscience.iop.org/article/10.1088/1741-4326/acf3fc",
         "https://doi.org/10.1088/1741-4326/ada2ab",
-        "https://doi.org/10.1088/1741-4326/ae6f31",
+        "https://iopscience.iop.org/article/10.1088/1741-4326/ae6f31",
     ]
     assert len(provider.build_payload("No papers", cfg)[0]["messages"][0]["content"]) == 1
     assert len(provider.build_payload(brief, {**cfg, "json": True})[0]["messages"][0]["content"]) == 1
