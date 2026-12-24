@@ -198,7 +198,7 @@ def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkey
     assert request["url"] == "http://cliproxy.invalid:8317/v1/messages"
     assert request["headers"]["Authorization"] == "Bearer token"
     assert request["headers"]["Anthropic-version"] == "2023-06-01"
-    assert request["max_tokens"] == 50000 + 64000  # The answer's limit and room to think
+    assert request["max_tokens"] == 128000  # The answer's limit and room to think, up to Claude's own
     assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert request["output_config"] == {"effort": "high"}
     assert [tool["name"] for tool in request["tools"]] == ["web_search", "web_fetch"]
@@ -309,7 +309,7 @@ def test_claude_gets_room_to_think_up_to_its_own_limit() -> None:
     def limit(model: str, tokens: int) -> int:
         return provider.build_payload("Judge this", {"model": model, "max_completion_tokens": tokens})[0]["max_tokens"]
 
-    assert [limit("claude-haiku-5-5", tokens) for tokens in (16000, 120000)] == [80000, 128000]
+    assert [limit("claude-haiku-5-5", tokens) for tokens in (4000, 16000, 120000)] == [116000, 128000, 128000]
 
 
 def test_claude_cut_off_while_thinking_writes_from_its_research(monkeypatch) -> None:
@@ -332,9 +332,35 @@ def test_claude_cut_off_while_thinking_writes_from_its_research(monkeypatch) -> 
     with pytest.raises(RuntimeError, match="no answer text"):
         _run_claude(monkeypatch, {**cut_off, "content": [{"type": "thinking", "thinking": "Hm"}]})
 
-    # A report that ran out of room is still given back.
-    answer, _ = _run_claude(monkeypatch, cut_off)
-    assert provider.parse_response(answer).startswith("# Tritium")
+    # A report it had hardly begun is written again.
+    answer, requests = _run_claude(monkeypatch, cut_off, report)
+    assert provider.parse_response(answer).startswith("# The report")
+    assert requests[1]["messages"][1]["content"][-1]["type"] == "web_search_tool_result"
+
+
+def test_claude_goes_on_with_a_report_that_was_cut_off(monkeypatch) -> None:
+    written = "# Tritium\n\n" + "Stocks are small. " * 300 + "\n\n| Case | kg |\n|---|---|\n| Base | 1.14 |\n"
+    cut_off = {
+        **_haiku_answer(),
+        "stop_reason": "max_tokens",
+        "content": [*_search(), {"type": "text", "text": written + "| Stress ("}, _cited("5.4", "https://b.org"), {"type": "text", "text": " kg"}],
+    }
+    rest = {
+        **_haiku_answer(),
+        "content": [{"type": "thinking", "thinking": "On with the table."}, {"type": "text", "text": "| Stress | 5.4 |\n\nDone."}],
+    }
+
+    answer, requests = _run_claude(monkeypatch, cut_off, rest)
+    assert provider.parse_response(answer) == written + "| Stress | 5.4 |\n\nDone."
+    beginning, go_on = requests[1]["messages"][1:]
+    assert beginning["content"] == [*_search(), {"type": "text", "text": written}]  # Without the unfinished line
+    assert go_on["content"].endswith("The last line that arrived is:\n| Base | 1.14 |")
+    assert requests[1]["tool_choice"] == {"type": "none"}
+    assert answer["usage"]["output_tokens"] == 100
+
+    # It is asked once; what there is by then is given back.
+    answer, requests = _run_claude(monkeypatch, cut_off, {**rest, "stop_reason": "max_tokens"})
+    assert len(requests) == 2 and provider.parse_response(answer).endswith("Done.")
 
 
 def test_claude_through_the_proxy_is_counted_in_claudes_shape(monkeypatch) -> None:

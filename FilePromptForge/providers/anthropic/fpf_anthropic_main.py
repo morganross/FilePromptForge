@@ -49,13 +49,20 @@ SOURCES_NOTE = (
     "address. Readers can't see your search tool's index numbers (such as 43-2), so never write them."
 )
 # Claude 5 spends its thinking out of max_tokens. The configured limit is meant for the answer,
-# so thinking gets room of its own: Haiku once thought through 59,000 tokens and wrote nothing.
-CLAUDE_5_THINKING_TOKENS = 64_000
+# so thinking gets room of its own: Haiku once thought through 59,000 tokens and wrote nothing,
+# and with several whole papers to weigh it used 74,200.
+CLAUDE_5_THINKING_TOKENS = 112_000
 CLAUDE_5_MAX_OUTPUT_TOKENS = 128_000
-# Sent once when all of it went on research and thinking, so that work isn't lost.
+# Sent once when the limit is reached before the answer is complete, so the research isn't lost.
+# An answer that had hardly begun is written again; a longer one goes on where it stopped.
+SHORT_BEGINNING = 4_000
 WRITE_NOW = (
-    "You reached the output limit before writing your answer. Don't research further. Using what you have "
-    "found so far, write the complete answer to the request above now."
+    "You reached the output limit before your answer was complete, so nothing of it was used. Don't research "
+    "further. Using what you have found so far, write the complete answer to the request above now."
+)
+GO_ON = (
+    "Your answer reached the output limit and stopped. Don't research further. Go on exactly where it stops, "
+    "without repeating anything or remarking on this. The last line that arrived is:\n"
 )
 
 
@@ -339,40 +346,64 @@ def _finished_research(content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return kept
 
 
+def _whole_lines(content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The content without the line that was being written, which Claude then writes again."""
+    kept = list(content)
+    for index in range(len(kept) - 1, -1, -1):
+        if kept[index].get("type") != "text":
+            break
+        text = str(kept[index].get("text") or "")
+        end = text.rfind("\n") + 1
+        if text[:end].strip():
+            return [*kept[:index], {**kept[index], "text": text[:end]}]
+    return kept
+
+
 def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
     """Send the request, and go on when Claude hasn't written its answer yet.
 
-    It pauses after many searches ("pause_turn"), or it reaches the output limit while still
-    researching or thinking; then it is asked once to write from what it has found.
+    It pauses after many searches ("pause_turn"), or it reaches the output limit; then it is asked
+    once to write from what it has found, or to go on with an answer that stopped halfway.
     Returns one answer holding every part's content and the sum of their usage."""
     raw_json = post(payload)
-    asked_to_write = False
+    asked_again = False
     while isinstance(raw_json, dict):
         content = raw_json.get("content") or []
         if raw_json.get("stop_reason") == "pause_turn":
             LOG.info("Claude paused after %d content blocks; continuing the same answer", len(content))
             request = {**payload, "messages": [*payload["messages"], {"role": "assistant", "content": content}]}
-        elif raw_json.get("stop_reason") == "max_tokens" and not asked_to_write and content[-1:] and content[-1].get("type") != "text":
-            content = _finished_research(content)
-            if not content:
+        elif raw_json.get("stop_reason") == "max_tokens" and not asked_again and content:
+            asked_again = True
+            writing = content[-1].get("type") == "text"
+            research = _finished_research(content)
+            going_on = writing and not (research and len(_answer_text({"content": content[len(research):]})) < SHORT_BEGINNING)
+            if going_on:
+                content = _whole_lines(content)
+                last_line = _join_text(content, _as_written).splitlines()[-1][-300:]
+                LOG.warning("Claude's answer stopped at max_tokens=%s; asking it to go on", payload.get("max_tokens"))
+            elif research:
+                content = research
+                LOG.warning("Claude reached max_tokens=%s before writing; asking it to write from its research", payload.get("max_tokens"))
+            else:
                 break
-            asked_to_write = True
-            LOG.warning("Claude reached max_tokens=%s before writing; asking it to write from its research", payload.get("max_tokens"))
             request = {
                 **payload,
                 "tool_choice": {"type": "none"},
                 "messages": [
                     *payload["messages"],
                     {"role": "assistant", "content": content},
-                    {"role": "user", "content": WRITE_NOW},
+                    {"role": "user", "content": GO_ON + last_line if going_on else WRITE_NOW},
                 ],
             }
         else:
             break
         more = post(request)
+        added = more.get("content") or []
+        if asked_again and going_on:  # Its thoughts in between would split the sentence or table it goes on with.
+            added = [block for block in added if block.get("type") == "text"]
         raw_json = {
             **more,
-            "content": [*content, *(more.get("content") or [])],
+            "content": [*content, *added],
             "usage": _add_usage(raw_json.get("usage") or {}, more.get("usage") or {}),
         }
     if not isinstance(raw_json, dict):
