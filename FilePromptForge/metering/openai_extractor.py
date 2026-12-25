@@ -161,8 +161,8 @@ class OpenAIMeteringExtractor:
                 "cached_tokens": cached_tokens,
                 # Audio tokens if present
                 "audio_tokens": audio_tokens,
-                # Only when the usage sums several calls: the prompt size of the largest one
-                "largest_call_input_tokens": _safe_int(u.get("largest_call_input_tokens")),
+                # Only when the usage sums several calls: each one's [prompt, cached, output] tokens
+                "model_calls": u.get("model_calls"),
             }
         }
         

@@ -163,7 +163,7 @@ def _from_chat(raw_json: Dict[str, Any]) -> Dict[str, Any]:
             "total_tokens": usage.get("total_tokens"),
             "input_tokens_details": usage.get("prompt_tokens_details") or {},
             "output_tokens_details": usage.get("completion_tokens_details") or {},
-            "largest_call_input_tokens": usage.get("largest_call_prompt_tokens"),
+            "model_calls": usage.get("model_calls"),
         },
     }
 

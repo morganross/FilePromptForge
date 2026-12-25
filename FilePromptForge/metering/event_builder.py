@@ -23,7 +23,7 @@ import traceback
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 try:
@@ -372,11 +372,11 @@ class MeteringEventBuilder:
         self,
         input_tokens: int,
         output_tokens: int,
-        prompt_size: int,
         cached_tokens: int = 0,
+        tier: Optional[Dict[str, Any]] = None,
     ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal, Optional[Decimal], bool]:
         """
-        Calculate token costs. prompt_size, the largest single prompt sent, decides the tariff.
+        Calculate token costs, at the prices of tier (a long-prompt tariff) when given.
         cached_tokens, a part of input_tokens, have the model's cached price. A model without one
         gives no discount, so they stay at the input price.
         
@@ -394,10 +394,7 @@ class MeteringEventBuilder:
             _log_exit("_calculate_token_cost", result)
             return result
         
-        # Long-prompt tariffs apply to the entire request, including its output.
-        for tier in (rec.get("metadata") or {}).get("pricing_tiers") or []:
-            if prompt_size >= tier["minimum_input_tokens"]:
-                rec = {**rec, **tier}
+        rec = {**rec, **(tier or {})}
         input_price = rec.get("input_price_per_million_usd")
         output_price = rec.get("output_price_per_million_usd")
         input_price_decimal = _as_nonnegative_decimal(input_price)
@@ -448,6 +445,31 @@ class MeteringEventBuilder:
         _log_exit("_calculate_token_cost", (input_cost, output_cost, cached_cost, total))
         return input_cost, output_cost, cached_cost, total, discounted
     
+    def _long_prompt_tier(self, prompt_tokens: int) -> Optional[Dict[str, Any]]:
+        """The tariff for a prompt this long, or None. It covers the whole call, its output included."""
+        tiers = ((self._find_pricing_record() or {}).get("metadata") or {}).get("pricing_tiers") or []
+        reached = [tier for tier in tiers if prompt_tokens >= tier["minimum_input_tokens"]]
+        return max(reached, key=lambda tier: tier["minimum_input_tokens"], default=None)
+
+    def _calculate_calls_cost(
+        self, input_tokens: int, output_tokens: int, cached_tokens: int, model_calls: Optional[List[List[int]]],
+    ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal, Optional[Decimal], bool]:
+        """
+        _calculate_token_cost for an answer that may sum several model calls, each given as
+        [prompt, cached, output] tokens. A long-prompt tariff goes by the call, not by the sum.
+        """
+        if not model_calls:
+            return self._calculate_token_cost(input_tokens, output_tokens, cached_tokens, self._long_prompt_tier(input_tokens))
+        parts = []
+        for prompt, cached, output in model_calls:
+            tier = self._long_prompt_tier(prompt)
+            if tier:
+                parts.append(self._calculate_token_cost(prompt, output, cached, tier))
+                input_tokens, output_tokens, cached_tokens = input_tokens - prompt, output_tokens - output, cached_tokens - cached
+        parts.append(self._calculate_token_cost(max(input_tokens, 0), max(output_tokens, 0), max(cached_tokens, 0)))
+        input_costs, output_costs, cached_costs, totals, discounted = zip(*parts)
+        return sum(input_costs), sum(output_costs), sum(cached_costs), sum(totals), any(discounted)
+
     def _extract_metering(self, response: Dict[str, Any]) -> Dict[str, Any]:
         """
         Extract metering data using provider-specific extractor.
@@ -592,11 +614,11 @@ class MeteringEventBuilder:
         billable_input_tokens = billing_buckets["billable_input_tokens"]
         billable_output_tokens = billing_buckets["billable_output_tokens"]
         cached_tokens = billing_buckets["cached_input_tokens"]
-        input_cost, output_cost, cached_cost, token_cost, cached_discounted = self._calculate_token_cost(
+        input_cost, output_cost, cached_cost, token_cost, cached_discounted = self._calculate_calls_cost(
             billable_input_tokens,
             billable_output_tokens,
-            _as_nonnegative_int(provider_specific.get("largest_call_input_tokens")) or billable_input_tokens,
             cached_tokens,
+            provider_specific.get("model_calls"),
         )
         reasoning_tokens = (
             _as_nonnegative_int(provider_specific.get("reasoning_tokens"))

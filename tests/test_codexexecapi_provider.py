@@ -115,7 +115,7 @@ def test_codexexecapi_searches_are_counted_at_no_charge(monkeypatch) -> None:
     assert "tool_cost_unknown" not in event["cost"]["notes"]
 
 
-def _grok_answer(largest_call: int = 30_000) -> dict:
+def _grok_answer(calls: list[list[int]] | None = None) -> dict:
     return {
         "id": "chatcmpl-1",
         "model": "grok-4.7-high",
@@ -126,7 +126,7 @@ def _grok_answer(largest_call: int = 30_000) -> dict:
             "total_tokens": 251_000,
             "prompt_tokens_details": {"cached_tokens": 200_000},
             "completion_tokens_details": {"reasoning_tokens": 400},
-            "largest_call_prompt_tokens": largest_call,
+            "model_calls": calls or [[30_000, 20_000, 100], [220_000, 180_000, 900]],
         },
         "web_search_calls": [
             {"type": "web_search_call", "status": "completed", "action": {"type": "search", "query": "tritium", "sources": []}},
@@ -146,14 +146,17 @@ def test_grok_is_asked_to_search_through_the_chat_address() -> None:
     }
 
 
-@pytest.mark.parametrize(("largest_call", "price"), [(30_000, 2.0), (210_000, 4.0)])
-def test_grok_searches_reasoning_and_price_are_read_from_its_answer(monkeypatch, largest_call: int, price: float) -> None:
+@pytest.mark.parametrize(("calls", "long_call"), [
+    ([[100_000, 80_000, 100], [150_000, 120_000, 900]], (0, 0, 0)),
+    ([[30_000, 20_000, 100], [220_000, 180_000, 900]], (220_000, 180_000, 900)),
+])
+def test_grok_searches_reasoning_and_price_are_read_from_its_answer(monkeypatch, calls, long_call) -> None:
     from pathlib import Path
 
     monkeypatch.syspath_prepend(str(Path(provider.__file__).resolve().parents[2]))
     from metering.event_builder import MeteringEventBuilder
 
-    response = provider._read_response(provider._from_chat(_grok_answer(largest_call)))
+    response = provider._read_response(provider._from_chat(_grok_answer(calls)))
     assert provider.parse_response(response) == "A cited report."
     assert provider.extract_reasoning(response).endswith("reasoning_output_tokens=400")
 
@@ -170,9 +173,12 @@ def test_grok_searches_reasoning_and_price_are_read_from_its_answer(monkeypatch,
     event = builder.build_event(response=response, latency_ms=1)
     assert event["tools"]["web_search"]["query_count"] == 1
     assert event["tools"]["web_search"]["open_page_count"] == 1
-    # The answer sums several calls; only the largest prompt decides whether the long-prompt price applies.
-    # 200,000 of the 250,000 prompt tokens came from the cache, at a quarter of the price.
-    assert float(event["cost"]["total"]) == pytest.approx(0.05 * price + 0.2 * price / 4 + 0.001 * price * 3)
+    # The answer sums two calls, 250,000 prompt tokens of which 200,000 came from the cache at a quarter of
+    # the price. The double long-prompt price goes by the call: the sum alone never sets it.
+    prompt, cached, output = long_call
+    base = 0.05 * 2.0 + 0.2 * 0.5 + 0.001 * 6.0
+    doubled = ((prompt - cached) * 2.0 + cached * 0.5 + output * 6.0) / 1_000_000
+    assert float(event["cost"]["total"]) == pytest.approx(base + doubled)
 
 
 def _search(url: str = "https://www.example.org/a") -> list[dict]:
