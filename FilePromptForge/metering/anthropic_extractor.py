@@ -116,7 +116,7 @@ class AnthropicMeteringExtractor:
         - usage.input_tokens: total input tokens (includes search content tokens)
         - usage.output_tokens: total output tokens
         - usage.cache_read_input_tokens: tokens served from prompt cache (0.1x rate)
-        - usage.cache_creation_input_tokens: tokens written to prompt cache (1.25x rate)
+        - usage.cache_creation_input_tokens: tokens written to prompt cache (1.25x rate, or 2x when kept for an hour)
 
         Returns dict with:
         - input: input_tokens
@@ -125,6 +125,7 @@ class AnthropicMeteringExtractor:
         - provider_specific:
             - cached_tokens: cache_read_input_tokens (for cost calc at reduced rate)
             - cache_creation_tokens: cache_creation_input_tokens
+            - cache_creation_1h_tokens: the part of those that is kept for an hour
             - reasoning_tokens: estimated from thinking content blocks
         """
         _log_entry("extract_tokens", usage=self._usage)
@@ -135,6 +136,7 @@ class AnthropicMeteringExtractor:
         output_tokens = _safe_int(u.get("output_tokens"))
         cache_read_tokens = _safe_int(u.get("cache_read_input_tokens"))
         cache_creation_tokens = _safe_int(u.get("cache_creation_input_tokens"))
+        cache_creation_1h_tokens = _safe_int((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens"))
 
         # Calculate total
         total_tokens = input_tokens + output_tokens
@@ -158,7 +160,11 @@ class AnthropicMeteringExtractor:
             "provider_specific": {
                 "cached_tokens": cache_read_tokens,
                 "cache_creation_tokens": cache_creation_tokens,
+                "cache_creation_1h_tokens": cache_creation_1h_tokens,
                 "reasoning_tokens": reasoning_tokens,
+                # Only when the usage sums several requests: each one's [prompt, cached, output,
+                # written to the cache for 5 minutes, for an hour] tokens
+                "model_calls": u.get("model_calls"),
             },
         }
 

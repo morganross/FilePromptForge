@@ -369,6 +369,21 @@ def _add_usage(total: Dict[str, Any], more: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _calls(usage: Dict[str, Any]) -> List[List[int]]:
+    """Each request's [prompt, cached, output, written to the cache for 5 minutes, for an hour] tokens."""
+    if usage.get("model_calls"):
+        return usage["model_calls"]
+    cached, written = usage.get("cache_read_input_tokens") or 0, usage.get("cache_creation_input_tokens") or 0
+    for_an_hour = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+    prompt = (usage.get("input_tokens") or 0) + cached + written
+    return [[prompt, cached, usage.get("output_tokens") or 0, written - for_an_hour, for_an_hour]]
+
+
+def _sum_usage(first: Dict[str, Any], more: Dict[str, Any]) -> Dict[str, Any]:
+    """The usage of both, with every request listed: the size of one decides whether it is charged as a long prompt."""
+    return {**_add_usage(first, more), "model_calls": [*_calls(first), *_calls(more)]}
+
+
 def _finished_research(content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The content up to its last finished search or page: a cut-off block can't be sent back."""
     kept = list(content)
@@ -438,7 +453,7 @@ def complete_answer(
         raw_json = {
             **more,
             "content": [*content, *added],
-            "usage": _add_usage(raw_json.get("usage") or {}, more.get("usage") or {}),
+            "usage": _sum_usage(raw_json.get("usage") or {}, more.get("usage") or {}),
         }
     if not isinstance(raw_json, dict):
         raise RuntimeError("Claude returned non-object JSON")
@@ -463,7 +478,7 @@ def complete_answer(
         return {
             **again,
             "content": [*(block for block in content if block.get("type") != "text"), *again["content"]],
-            "usage": _add_usage(raw_json.get("usage") or {}, again.get("usage") or {}),
+            "usage": _sum_usage(raw_json.get("usage") or {}, again.get("usage") or {}),
         }
     return raw_json
 

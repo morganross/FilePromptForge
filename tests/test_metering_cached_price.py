@@ -65,3 +65,63 @@ def test_a_price_stated_by_the_provider_stays_as_it_is(monkeypatch) -> None:
                         "prompt_tokens_details": {"cached_tokens": 80_000}}}
 
     assert float(_cost(monkeypatch, "openrouter", "some-model", answer, CACHED)["total"]) == pytest.approx(0.05)
+
+
+# Haiku's prices: writing to the cache costs 1.25 times the input price for 5 minutes and twice for an hour.
+WRITES = {
+    **CACHED, "cache_write_5m_price_per_million_usd": 2.5, "cache_write_1h_price_per_million_usd": 4.0,
+    "pricing_tiers": [{
+        "minimum_input_tokens": 100_001, "input_price_per_million_usd": 10.0, "output_price_per_million_usd": 50.0,
+        "cached_input_price_per_million_usd": 1.0, "cache_write_5m_price_per_million_usd": 12.5,
+        "cache_write_1h_price_per_million_usd": 20.0,
+    }],
+}
+
+
+@pytest.mark.parametrize(("durations", "expected"), [
+    ({}, 0.01 + 0.0375),  # Without a duration it is Anthropic's default, 5 minutes.
+    ({"ephemeral_5m_input_tokens": 15_000, "ephemeral_1h_input_tokens": 0}, 0.01 + 0.0375),
+    ({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 15_000}, 0.01 + 0.06),
+    ({"ephemeral_5m_input_tokens": 5_000, "ephemeral_1h_input_tokens": 10_000}, 0.01 + 0.0125 + 0.04),
+])
+def test_text_written_to_the_cache_has_its_own_price(monkeypatch, durations: dict, expected: float) -> None:
+    answer = {"usage": {**CLAUDE["usage"], "cache_creation": durations}}
+    cost = _cost(monkeypatch, "codexexecapi", "claude-haiku-5-5", answer, WRITES)
+
+    assert float(cost["input_tokens_cost"]) == pytest.approx(expected)
+    assert float(cost["total"]) == pytest.approx(expected + 0.016 + 0.01)
+
+
+def test_openrouters_names_for_the_write_prices_are_read_too(monkeypatch) -> None:
+    prices = {"raw_pricing": {**CACHED["raw_pricing"], "input_cache_write": "0.0000025", "input_cache_write_1h": "0.000004"}}
+    answer = {"usage": {**CLAUDE["usage"], "cache_creation": {"ephemeral_1h_input_tokens": 15_000}}}
+
+    assert float(_cost(monkeypatch, "anthropic", "claude-opus-5", answer, prices)["input_tokens_cost"]) == pytest.approx(0.07)
+
+
+def test_a_long_prompt_uses_that_tiers_write_price(monkeypatch) -> None:
+    answer = {"usage": {"input_tokens": 1000, "output_tokens": 1000, "cache_read_input_tokens": 100_000,
+                        "cache_creation_input_tokens": 50_000, "cache_creation": {"ephemeral_1h_input_tokens": 50_000}}}
+
+    assert float(_cost(monkeypatch, "codexexecapi", "claude-haiku-5-5", answer, WRITES)["total"]) == pytest.approx(
+        0.01 + 0.1 + 1.0 + 0.05)
+
+
+def test_an_answer_in_parts_is_priced_part_by_part(monkeypatch) -> None:
+    """Claude paused twice. No part is a long prompt except the last, though their sum always was."""
+    monkeypatch.syspath_prepend(str(Path(list(FilePromptForge.__path__)[0]).resolve()))
+    from providers.anthropic.fpf_anthropic_main import complete_answer
+
+    def part(stop: str, read: int, written: int) -> dict:
+        return {"stop_reason": stop, "content": [{"type": "server_tool_use"}, {"type": "text", "text": "Found."}],
+                "usage": {"input_tokens": 1000, "output_tokens": 1000, "cache_read_input_tokens": read,
+                          "cache_creation_input_tokens": written, "cache_creation": {"ephemeral_1h_input_tokens": written}}}
+
+    parts = [part("pause_turn", 0, 60_000), part("pause_turn", 60_000, 30_000), part("end_turn", 90_000, 20_000)]
+    answer = complete_answer(lambda request: parts.pop(0), {"messages": [], "max_tokens": 5000})
+
+    assert answer["usage"]["model_calls"] == [
+        [61_000, 0, 1000, 0, 60_000], [91_000, 60_000, 1000, 0, 30_000], [111_000, 90_000, 1000, 0, 20_000]]
+    short = 2 * 0.002 + 0.012 + 0.24 + 0.12 + 2 * 0.01  # input, read, written twice, output
+    long = 0.01 + 0.09 + 0.4 + 0.05
+    assert float(_cost(monkeypatch, "codexexecapi", "claude-haiku-5-5", answer, WRITES)["total"]) == pytest.approx(short + long)

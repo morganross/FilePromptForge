@@ -295,7 +295,8 @@ class MeteringEventBuilder:
     def _calculate_billable_token_buckets(self, tokens: Dict[str, Any]) -> Dict[str, Any]:
         """
         Map provider-specific token names into what is charged as input and as output.
-        cached_input_tokens is the part of the input that has the model's cached price.
+        cached_input_tokens is the part of the input that has the model's cached price, and
+        written_tokens the parts that Claude wrote to its cache for 5 minutes and for an hour.
         Raw subtype counts stay in provider_specific for audit.
         """
         provider_specific = tokens.get("provider_specific") or {}
@@ -321,6 +322,7 @@ class MeteringEventBuilder:
 
         # Anthropic counts cached tokens beside its input tokens; the others count them inside.
         cached_input_tokens = _as_nonnegative_int(provider_specific.get("cached_tokens"))
+        written_tokens = (0, 0)
         if provider in {"google", "googledp"}:
             add_input("tool_use_prompt_tokens", provider_specific.get("tool_use_prompt_tokens"))
             add_output("thoughts_tokens", provider_specific.get("thoughts_tokens"))
@@ -329,6 +331,9 @@ class MeteringEventBuilder:
         elif provider == "anthropic":
             add_input("cached_tokens", cached_input_tokens)
             add_input("cache_creation_tokens", provider_specific.get("cache_creation_tokens"))
+            written = input_components.get("cache_creation_tokens", 0)
+            for_an_hour = min(written, _as_nonnegative_int(provider_specific.get("cache_creation_1h_tokens")))
+            written_tokens = (written - for_an_hour, for_an_hour)
             notes.append("anthropic_cache_tokens_added_to_input")
             if _as_nonnegative_int(provider_specific.get("reasoning_tokens")) > 0:
                 notes.append("anthropic_reasoning_count_audit_only_output_tokens_used")
@@ -352,6 +357,7 @@ class MeteringEventBuilder:
             "billable_input_tokens": sum(input_components.values()),
             "billable_output_tokens": sum(output_components.values()),
             "cached_input_tokens": cached_input_tokens,
+            "written_tokens": written_tokens,
             "input_priced_components": input_components,
             "output_priced_components": output_components,
             "notes": notes,
@@ -374,11 +380,14 @@ class MeteringEventBuilder:
         output_tokens: int,
         cached_tokens: int = 0,
         tier: Optional[Dict[str, Any]] = None,
+        written_tokens: tuple[int, int] = (0, 0),
     ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal, Optional[Decimal], bool]:
         """
         Calculate token costs, at the prices of tier (a long-prompt tariff) when given.
         cached_tokens, a part of input_tokens, have the model's cached price. A model without one
         gives no discount, so they stay at the input price.
+        written_tokens, also a part of input_tokens, went into the provider's cache for 5 minutes and
+        for an hour. Each has a price of its own, above the input price, and counts as input cost.
         
         Returns:
             (input_cost without the discounted tokens, output_cost, cached_cost, total_token_cost,
@@ -394,6 +403,7 @@ class MeteringEventBuilder:
             _log_exit("_calculate_token_cost", result)
             return result
         
+        write_prices = self._cache_write_prices(rec, tier)
         rec = {**rec, **(tier or {})}
         input_price = rec.get("input_price_per_million_usd")
         output_price = rec.get("output_price_per_million_usd")
@@ -416,7 +426,12 @@ class MeteringEventBuilder:
         output_cost = None
         
         if input_price_decimal is not None:
-            input_cost = _quantize((input_tokens / 1_000_000.0) * float(input_price_decimal))
+            written_cost = _quantize(0)
+            for tokens, price in zip(written_tokens, write_prices):
+                if tokens and price is not None:
+                    input_tokens -= tokens
+                    written_cost += _quantize((tokens / 1_000_000.0) * float(price))
+            input_cost = _quantize((input_tokens / 1_000_000.0) * float(input_price_decimal)) + written_cost
             _log_step("_calculate_token_cost", "input_cost", 
                      f"{input_tokens} tokens * ${input_price}/M = ${input_cost}")
         else:
@@ -445,6 +460,20 @@ class MeteringEventBuilder:
         _log_exit("_calculate_token_cost", (input_cost, output_cost, cached_cost, total))
         return input_cost, output_cost, cached_cost, total, discounted
     
+    @staticmethod
+    def _cache_write_prices(rec: Dict[str, Any], tier: Optional[Dict[str, Any]]) -> List[Optional[Decimal]]:
+        """What a million tokens cost that go into the cache for 5 minutes and for an hour, or None."""
+        metadata = rec.get("metadata") or {}
+        prices = []
+        for life, per_token_name in (("5m", "input_cache_write"), ("1h", "input_cache_write_1h")):
+            name = f"cache_write_{life}_price_per_million_usd"
+            price = _as_nonnegative_decimal((tier or metadata).get(name))
+            if price is None and not tier:
+                per_token = _as_nonnegative_decimal((metadata.get("raw_pricing") or {}).get(per_token_name))
+                price = per_token * 1_000_000 if per_token else None
+            prices.append(price)
+        return prices
+
     def _long_prompt_tier(self, prompt_tokens: int) -> Optional[Dict[str, Any]]:
         """The tariff for a prompt this long, or None. It covers the whole call, its output included."""
         tiers = ((self._find_pricing_record() or {}).get("metadata") or {}).get("pricing_tiers") or []
@@ -453,20 +482,23 @@ class MeteringEventBuilder:
 
     def _calculate_calls_cost(
         self, input_tokens: int, output_tokens: int, cached_tokens: int, model_calls: Optional[List[List[int]]],
+        written_tokens: tuple[int, int] = (0, 0),
     ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal, Optional[Decimal], bool]:
         """
         _calculate_token_cost for an answer that may sum several model calls, each given as
-        [prompt, cached, output] tokens. A long-prompt tariff goes by the call, not by the sum.
+        [prompt, cached, output] tokens, Claude's also with its two written_tokens. A long-prompt
+        tariff goes by the call, not by the sum.
         """
         if not model_calls:
-            return self._calculate_token_cost(input_tokens, output_tokens, cached_tokens, self._long_prompt_tier(input_tokens))
+            return self._calculate_token_cost(input_tokens, output_tokens, cached_tokens, self._long_prompt_tier(input_tokens), written_tokens)
         parts = []
-        for prompt, cached, output in model_calls:
+        for prompt, cached, output, *written in model_calls:
             tier = self._long_prompt_tier(prompt)
             if tier:
-                parts.append(self._calculate_token_cost(prompt, output, cached, tier))
+                parts.append(self._calculate_token_cost(prompt, output, cached, tier, tuple(written) or (0, 0)))
+                written_tokens = tuple(max(all_ - own, 0) for all_, own in zip(written_tokens, written or (0, 0)))
                 input_tokens, output_tokens, cached_tokens = input_tokens - prompt, output_tokens - output, cached_tokens - cached
-        parts.append(self._calculate_token_cost(max(input_tokens, 0), max(output_tokens, 0), max(cached_tokens, 0)))
+        parts.append(self._calculate_token_cost(max(input_tokens, 0), max(output_tokens, 0), max(cached_tokens, 0), None, written_tokens))
         input_costs, output_costs, cached_costs, totals, discounted = zip(*parts)
         return sum(input_costs), sum(output_costs), sum(cached_costs), sum(totals), any(discounted)
 
@@ -619,6 +651,7 @@ class MeteringEventBuilder:
             billable_output_tokens,
             cached_tokens,
             provider_specific.get("model_calls"),
+            billing_buckets["written_tokens"],
         )
         reasoning_tokens = (
             _as_nonnegative_int(provider_specific.get("reasoning_tokens"))
