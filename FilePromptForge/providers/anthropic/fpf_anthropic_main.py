@@ -67,6 +67,11 @@ GO_ON = (
     "Your answer reached the output limit and stopped. Don't research further. Go on exactly where it stops, "
     "without repeating anything or remarking on this. The last line that arrived is:\n"
 )
+# Sent once when Claude answered from memory, because FPF refuses an answer without a web search.
+SEARCH_FIRST = (
+    "You answered without searching the web, so your answer can't be used. Search the web now to check what your "
+    "answer depends on most. Then give the complete answer to the request above again, in the format it asks for."
+)
 
 
 def _normalize_model(model: str) -> str:
@@ -380,11 +385,14 @@ def _whole_lines(content: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return kept
 
 
-def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+def complete_answer(
+    post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: Dict[str, Any], ask_to_search: bool = True
+) -> Dict[str, Any]:
     """Send the request, and go on when Claude hasn't written its answer yet.
 
     It pauses after many searches ("pause_turn"), or it reaches the output limit; then it is asked
-    once to write from what it has found, or to go on with an answer that stopped halfway.
+    once to write from what it has found, or to go on with an answer that stopped halfway. An answer
+    written without any search is asked for once more, with a search.
     Returns one answer holding every part's content and the sum of their usage."""
     raw_json = post(payload)
     asked_again = False
@@ -438,6 +446,20 @@ def complete_answer(post: Callable[[Dict[str, Any]], Dict[str, Any]], payload: D
             # Still thinking or searching: any text so far is progress notes, not the answer.
             raise RuntimeError(f"Claude reached max_tokens={payload.get('max_tokens')} before writing its answer")
         LOG.warning("Claude's answer was cut off at max_tokens=%s", payload.get("max_tokens"))
+    content = raw_json["content"]
+    if ask_to_search and payload.get("tools") and not any(block.get("type") == "server_tool_use" for block in content):
+        LOG.warning("Claude answered without a web search; asking it to search and answer again")
+        messages = [
+            *payload["messages"],
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": SEARCH_FIRST},
+        ]
+        again = complete_answer(post, {**payload, "messages": messages}, ask_to_search=False)
+        return {
+            **again,
+            "content": [*(block for block in content if block.get("type") != "text"), *again["content"]],
+            "usage": _add_usage(raw_json.get("usage") or {}, again.get("usage") or {}),
+        }
     return raw_json
 
 
