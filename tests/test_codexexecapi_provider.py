@@ -350,9 +350,10 @@ def test_claude_that_answered_without_a_search_is_asked_for_one_once(monkeypatch
     thought = {"type": "thinking", "thinking": "I know this.", "signature": "s"}
     from_memory = {**_haiku_answer(), "content": [thought, {"type": "text", "text": '{"score": 1}'}]}
     checked = {**_haiku_answer(), "content": [*_search(), {"type": "text", "text": '{"score": 4}'}]}
-    answer, requests = _run_claude(monkeypatch, from_memory, checked, cfg={"json_output": True})
+    answer, requests = _run_claude(monkeypatch, from_memory, checked, cfg={"json": True})
 
     assert len(requests) == 2
+    assert "Search the web before you answer" in requests[0]["system"]
     assert requests[1]["messages"][:-1] == [*requests[0]["messages"], {"role": "assistant", "content": from_memory["content"]}]
     assert "Search the web now" in requests[1]["messages"][-1]["content"]
     assert provider.parse_response(answer) == '{"score": 4}'

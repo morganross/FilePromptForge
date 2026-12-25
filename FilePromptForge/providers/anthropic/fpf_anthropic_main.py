@@ -46,6 +46,10 @@ _LINK = re.compile(r"https?://[^\s<>\"'\])]+")
 DOI_LINKS_NOTE = "You can open the sources this request names by DOI at these addresses:"
 MAX_DOI_LINKS = 30
 DOI_LOOKUP_SECONDS = 5
+SEARCH_NOTE = (
+    "Search the web before you answer, also when you judge or combine texts: an answer without a web search "
+    "isn't accepted."
+)
 SOURCES_NOTE = (
     "When you write a report: open the pages the request names and those your main claims depend "
     "on, instead of relying on search extracts. Name each source where you use it and link its web "
@@ -217,6 +221,7 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
         effort = (cfg.get("reasoning") or {}).get("effort")
         if effort:
             payload["output_config"] = {"effort": effort}
+        payload["system"] = SEARCH_NOTE
         if not request_json:
             opener = dict(WEB_FETCH_TOOL)
             if effort in DEEP_EFFORTS:
@@ -224,7 +229,7 @@ def build_payload(prompt: str, cfg: Dict) -> Tuple[Dict, Optional[Dict]]:
             payload["tools"].append(opener)
             if links := _doi_links(prompt):
                 messages[0]["content"].append({"type": "text", "text": "\n".join([DOI_LINKS_NOTE, *links])})
-            payload["system"] = SOURCES_NOTE
+            payload["system"] += " " + SOURCES_NOTE
 
     # Allow system prompt passthrough when provided
     if cfg.get("system"):
