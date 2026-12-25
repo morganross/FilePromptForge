@@ -162,15 +162,17 @@ def test_grok_searches_reasoning_and_price_are_read_from_its_answer(monkeypatch,
         "model": "codexexecapi/grok-4.7-high",
         "input_price_per_million_usd": 2.0,
         "output_price_per_million_usd": 6.0,
-        "metadata": {"pricing_tiers": [
-            {"minimum_input_tokens": 200_000, "input_price_per_million_usd": 4.0, "output_price_per_million_usd": 12.0},
+        "metadata": {"raw_pricing": {"input_cache_read": "0.0000005"}, "pricing_tiers": [
+            {"minimum_input_tokens": 200_000, "input_price_per_million_usd": 4.0,
+             "output_price_per_million_usd": 12.0, "cached_input_price_per_million_usd": 1.0},
         ]},
     }]
     event = builder.build_event(response=response, latency_ms=1)
     assert event["tools"]["web_search"]["query_count"] == 1
     assert event["tools"]["web_search"]["open_page_count"] == 1
     # The answer sums several calls; only the largest prompt decides whether the long-prompt price applies.
-    assert float(event["cost"]["total"]) == pytest.approx(0.25 * price + 0.001 * price * 3)
+    # 200,000 of the 250,000 prompt tokens came from the cache, at a quarter of the price.
+    assert float(event["cost"]["total"]) == pytest.approx(0.05 * price + 0.2 * price / 4 + 0.001 * price * 3)
 
 
 def _search(url: str = "https://www.example.org/a") -> list[dict]:

@@ -294,7 +294,8 @@ class MeteringEventBuilder:
 
     def _calculate_billable_token_buckets(self, tokens: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Map provider-specific token names into ACM's two stored price buckets.
+        Map provider-specific token names into what is charged as input and as output.
+        cached_input_tokens is the part of the input that has the model's cached price.
         Raw subtype counts stay in provider_specific for audit.
         """
         provider_specific = tokens.get("provider_specific") or {}
@@ -305,7 +306,7 @@ class MeteringEventBuilder:
         raw_output_tokens = _as_nonnegative_int(tokens.get("output"))
         input_components: Dict[str, int] = {"input_tokens": raw_input_tokens}
         output_components: Dict[str, int] = {"output_tokens": raw_output_tokens}
-        notes = ["two_bucket_input_output_pricing"]
+        notes = []
         provider = self._answer_shape
 
         def add_input(name: str, value: Any) -> None:
@@ -318,23 +319,24 @@ class MeteringEventBuilder:
             if count > 0:
                 output_components[name] = count
 
+        # Anthropic counts cached tokens beside its input tokens; the others count them inside.
+        cached_input_tokens = _as_nonnegative_int(provider_specific.get("cached_tokens"))
         if provider in {"google", "googledp"}:
             add_input("tool_use_prompt_tokens", provider_specific.get("tool_use_prompt_tokens"))
-            add_input("cached_tokens", provider_specific.get("cached_tokens"))
             add_output("thoughts_tokens", provider_specific.get("thoughts_tokens"))
-            notes.append("google_thoughts_output_tool_cache_input")
+            cached_input_tokens = min(cached_input_tokens, raw_input_tokens)
+            notes.append("google_thoughts_output_tool_input")
         elif provider == "anthropic":
-            add_input("cached_tokens", provider_specific.get("cached_tokens"))
+            add_input("cached_tokens", cached_input_tokens)
             add_input("cache_creation_tokens", provider_specific.get("cache_creation_tokens"))
-            notes.append("anthropic_cache_tokens_input_priced")
+            notes.append("anthropic_cache_tokens_added_to_input")
             if _as_nonnegative_int(provider_specific.get("reasoning_tokens")) > 0:
                 notes.append("anthropic_reasoning_count_audit_only_output_tokens_used")
         elif provider in {"openai", "openaidp", "openrouter", "perplexity", "codexexecapi"}:
+            cached_input_tokens = min(cached_input_tokens, raw_input_tokens)
             notes.append(f"{provider}_top_level_input_output_used")
             if _as_nonnegative_int(provider_specific.get("reasoning_tokens")) > 0:
                 notes.append("reasoning_tokens_audit_only_output_tokens_used")
-            if _as_nonnegative_int(provider_specific.get("cached_tokens")) > 0:
-                notes.append("cached_tokens_audit_only_input_tokens_used")
         else:
             if raw_input_tokens <= 0:
                 add_input("cached_tokens", provider_specific.get("cached_tokens"))
@@ -343,20 +345,23 @@ class MeteringEventBuilder:
             if raw_output_tokens <= 0:
                 add_output("reasoning_tokens", provider_specific.get("reasoning_tokens"))
                 add_output("thoughts_tokens", provider_specific.get("thoughts_tokens"))
+            cached_input_tokens = input_components.get("cached_tokens", 0)
             notes.append("unknown_provider_top_level_tokens_preferred")
 
         result = {
             "billable_input_tokens": sum(input_components.values()),
             "billable_output_tokens": sum(output_components.values()),
+            "cached_input_tokens": cached_input_tokens,
             "input_priced_components": input_components,
             "output_priced_components": output_components,
             "notes": notes,
         }
         LOG.info(
-            "[METERING-BUILDER] Billable token buckets: provider=%s model=%s input=%d output=%d components_in=%s components_out=%s",
+            "[METERING-BUILDER] Billable token buckets: provider=%s model=%s input=%d cached=%d output=%d components_in=%s components_out=%s",
             self.provider,
             self.model,
             result["billable_input_tokens"],
+            cached_input_tokens,
             result["billable_output_tokens"],
             input_components,
             output_components,
@@ -368,12 +373,16 @@ class MeteringEventBuilder:
         input_tokens: int,
         output_tokens: int,
         prompt_size: int,
-    ) -> tuple[Decimal, Decimal, Decimal]:
+        cached_tokens: int = 0,
+    ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal, Optional[Decimal], bool]:
         """
         Calculate token costs. prompt_size, the largest single prompt sent, decides the tariff.
+        cached_tokens, a part of input_tokens, have the model's cached price. A model without one
+        gives no discount, so they stay at the input price.
         
         Returns:
-            (input_cost, output_cost, total_token_cost) - all 6 decimal places
+            (input_cost without the discounted tokens, output_cost, cached_cost, total_token_cost,
+            whether cached_tokens were discounted) - all costs 6 decimal places
         """
         _log_entry("_calculate_token_cost", input_tokens=input_tokens, output_tokens=output_tokens)
         
@@ -381,12 +390,11 @@ class MeteringEventBuilder:
         
         if not rec:
             LOG.warning("[METERING-BUILDER] No pricing record — costs recorded as unknown")
-            result = (None, None, None)
+            result = (None, None, _quantize(0), None, False)
             _log_exit("_calculate_token_cost", result)
             return result
         
         # Long-prompt tariffs apply to the entire request, including its output.
-        # Keep ACM's established input/output bucket accounting.
         for tier in (rec.get("metadata") or {}).get("pricing_tiers") or []:
             if prompt_size >= tier["minimum_input_tokens"]:
                 rec = {**rec, **tier}
@@ -394,8 +402,18 @@ class MeteringEventBuilder:
         output_price = rec.get("output_price_per_million_usd")
         input_price_decimal = _as_nonnegative_decimal(input_price)
         output_price_decimal = _as_nonnegative_decimal(output_price)
+        # A tier names its own cached price; the base one is read as acm2's price list reads it.
+        cached_price = _as_nonnegative_decimal(rec.get("cached_input_price_per_million_usd"))
+        if cached_price is None:
+            per_token = _as_nonnegative_decimal(((rec.get("metadata") or {}).get("raw_pricing") or {}).get("input_cache_read"))
+            cached_price = per_token * 1_000_000 if per_token else None
+        discounted = cached_tokens > 0 and cached_price is not None and input_price_decimal is not None
+        cached_cost = _quantize(0)
+        if discounted:
+            input_tokens -= cached_tokens
+            cached_cost = _quantize((cached_tokens / 1_000_000.0) * float(cached_price))
         
-        LOG.debug("[METERING-BUILDER] Prices: input=$%s/M, output=$%s/M", input_price, output_price)
+        LOG.debug("[METERING-BUILDER] Prices: input=$%s/M, cached=$%s/M, output=$%s/M", input_price, cached_price, output_price)
         
         input_cost = None
         output_cost = None
@@ -416,19 +434,19 @@ class MeteringEventBuilder:
         
         # Total is None if any component is unknown
         if input_cost is not None and output_cost is not None:
-            total = input_cost + output_cost
+            total = input_cost + cached_cost + output_cost
         elif input_cost is not None:
-            total = input_cost
+            total = input_cost + cached_cost
         elif output_cost is not None:
             total = output_cost
         else:
             total = None
         
-        LOG.info("[METERING-BUILDER] Token costs: input=%s, output=%s, total=%s", 
-                 input_cost, output_cost, total)
+        LOG.info("[METERING-BUILDER] Token costs: input=%s, cached=%s, output=%s, total=%s", 
+                 input_cost, cached_cost, output_cost, total)
         
-        _log_exit("_calculate_token_cost", (input_cost, output_cost, total))
-        return input_cost, output_cost, total
+        _log_exit("_calculate_token_cost", (input_cost, output_cost, cached_cost, total))
+        return input_cost, output_cost, cached_cost, total, discounted
     
     def _extract_metering(self, response: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -564,7 +582,7 @@ class MeteringEventBuilder:
         tools = metering.get("tools", {})
         raw_usage = metering.get("raw_usage", {})
         
-        # Calculate costs from exactly two ACM price buckets: input and output.
+        # Calculate costs from input, the part of it read from the provider's cache, and output.
         input_tokens = _as_nonnegative_int(tokens.get("input", 0))
         output_tokens = _as_nonnegative_int(tokens.get("output", 0))
         provider_specific = tokens.get("provider_specific") or {}
@@ -573,21 +591,18 @@ class MeteringEventBuilder:
         billing_buckets = self._calculate_billable_token_buckets(tokens)
         billable_input_tokens = billing_buckets["billable_input_tokens"]
         billable_output_tokens = billing_buckets["billable_output_tokens"]
-        input_cost, output_cost, token_cost = self._calculate_token_cost(
+        cached_tokens = billing_buckets["cached_input_tokens"]
+        input_cost, output_cost, cached_cost, token_cost, cached_discounted = self._calculate_token_cost(
             billable_input_tokens,
             billable_output_tokens,
             _as_nonnegative_int(provider_specific.get("largest_call_input_tokens")) or billable_input_tokens,
+            cached_tokens,
         )
         reasoning_tokens = (
             _as_nonnegative_int(provider_specific.get("reasoning_tokens"))
             + _as_nonnegative_int(provider_specific.get("thoughts_tokens"))
         )
-        cached_tokens = (
-            _as_nonnegative_int(provider_specific.get("cached_tokens"))
-            + _as_nonnegative_int(provider_specific.get("cache_creation_tokens"))
-        )
         reasoning_cost = _quantize(0)
-        cached_cost = _quantize(0)
         
         # Tool cost
         tool_cost = None
@@ -676,13 +691,14 @@ class MeteringEventBuilder:
 
             if authoritative_cost.get("input_cost_usd") is not None:
                 input_cost = authoritative_cost["input_cost_usd"]
+                cached_cost = _quantize(0)  # The provider's input cost already holds it.
             if authoritative_cost.get("output_cost_usd") is not None:
                 output_cost = authoritative_cost["output_cost_usd"]
 
             if input_cost is not None and output_cost is not None:
-                token_cost = input_cost + output_cost
+                token_cost = input_cost + cached_cost + output_cost
             elif input_cost is not None:
-                token_cost = input_cost
+                token_cost = input_cost + cached_cost
             elif output_cost is not None:
                 token_cost = output_cost
 
@@ -759,7 +775,7 @@ class MeteringEventBuilder:
                     **(tokens.get("provider_specific") or {}),
                     "billable_input_tokens": billable_input_tokens,
                     "billable_output_tokens": billable_output_tokens,
-                    "billing_rule": "two_bucket_input_output_only",
+                    "billing_rule": "input_cached_output",
                     "input_priced_components": billing_buckets["input_priced_components"],
                     "output_priced_components": billing_buckets["output_priced_components"],
                     "billing_notes": billing_buckets["notes"],
@@ -789,7 +805,7 @@ class MeteringEventBuilder:
                 "total": _format_decimal(total_cost),
                 "pricing_source": pricing_source,
                 "confidence": "exact" if ((rec and not has_unknown) or authoritative_total_override is not None) else "unknown",
-                "notes": [] if authoritative_total_override is not None else [n for n in ["token_cost_unknown" if token_cost is None else None, "tool_cost_unknown" if tool_cost is None else None, f"reasoning_tokens_priced_as_output:{reasoning_tokens}" if reasoning_tokens > 0 else None, f"cached_tokens_priced_as_input:{cached_tokens}" if cached_tokens > 0 else None, *billing_buckets["notes"]] if n],
+                "notes": [] if authoritative_total_override is not None else [n for n in ["token_cost_unknown" if token_cost is None else None, "tool_cost_unknown" if tool_cost is None else None, f"reasoning_tokens_priced_as_output:{reasoning_tokens}" if reasoning_tokens > 0 else None, f"cached_tokens_priced_{'at_discount' if cached_discounted else 'as_input'}:{cached_tokens}" if cached_tokens > 0 else None, *billing_buckets["notes"]] if n],
             },
             "latency_ms": latency_ms,
             "status": status,
