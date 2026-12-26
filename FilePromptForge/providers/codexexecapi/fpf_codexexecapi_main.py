@@ -27,16 +27,19 @@ LOG = logging.getLogger("fpf_codexexecapi_main")
 
 REQUIRES_GROUNDING = True
 REQUIRES_REASONING = True
+HELIUM_MODELS = {"gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"}
 # The models the live CLIProxyAPI serves and that pass FPF's grounding and reasoning checks
 # through it. gpt-5.5, gpt-5.4 and gpt-5.4-mini are not served (the proxy sent those requests
 # to api.openai.com).
 SUPPORTED_MODELS = {
     "claude-haiku-5-5",
+    "claude-sonnet-5-5",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
     "gpt-6-luna",
     "gpt-6.3-astra",
+    *HELIUM_MODELS,
     "grok-4.7-high",
 }
 
@@ -71,6 +74,8 @@ def _resolve_provider_url(model: str) -> str:
     base = str(os.getenv("CODEX_EXEC_API_URL") or "").strip().rstrip("/")
     if not base:
         raise RuntimeError("CODEX_EXEC_API_URL is required for CodexExecAPI provider")
+    if model in HELIUM_MODELS:
+        return base.removesuffix("/v1") + f"/v1beta/models/{model}:generateContent"
     path = "/v1/messages" if _is_claude(model) else "/v1/chat/completions" if _is_grok(model) else "/v1/responses"
     return base.removesuffix("/v1") + path
 
@@ -116,6 +121,20 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
             "Do not include prose or Markdown fences.\n\n"
             + prompt
         )
+
+    if model_to_use in HELIUM_MODELS:
+        # CLIProxyAPI's exact model name selects the thinking level. Its Gemini
+        # endpoint preserves search evidence and reports thinking separately.
+        config = {"thinkingConfig": {"includeThoughts": True}}
+        limit = cfg.get("max_output_tokens") or cfg.get("max_tokens")
+        if limit is not None:
+            config["maxOutputTokens"] = int(limit)
+        return {
+            "model": model_to_use,
+            "contents": [{"role": "user", "parts": [{"text": final_prompt}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": config,
+        }, None
 
     if _is_grok(model_to_use):
         # The model's name sets its effort. Cursor takes no output limit or temperature.
@@ -198,6 +217,24 @@ def _read_response(raw_json: Any) -> Dict[str, Any]:
     return raw_json
 
 
+def _helium_answer(post, payload: Dict[str, Any]) -> Dict[str, Any]:
+    # generateContent carries the model in the URL only.
+    response = post({k: v for k, v in payload.items() if k != "model"})
+    candidate = (response.get("candidates") or [{}])[0]
+    if candidate.get("finishReason") != "STOP":
+        raise RuntimeError(f"Helium did not complete its answer: {candidate.get('finishReason')}")
+    parts = (candidate.get("content") or {}).get("parts") or []
+    answer = "".join(p.get("text") or "" for p in parts if not p.get("thought")).strip()
+    if not answer:
+        raise RuntimeError("Helium returned no answer text")
+    grounding = candidate.get("groundingMetadata") or {}
+    if not (grounding.get("webSearchQueries") or grounding.get("groundingChunks")):
+        raise RuntimeError("Helium returned no Google Search evidence")
+    if not (response.get("usageMetadata") or {}).get("thoughtsTokenCount"):
+        raise RuntimeError("Helium returned no thinking usage")
+    return {**response, "model": payload["model"], "output_text": answer}
+
+
 def execute_and_verify(
     provider_url: str,
     payload: Dict[str, Any],
@@ -225,6 +262,8 @@ def execute_and_verify(
             LOG.info("CodexExecAPI request attempt %d/%d to %s", attempt, max_retries, url)
             if _is_claude(payload["model"]):
                 response = claude.complete_answer(post, payload)
+            elif payload["model"] in HELIUM_MODELS:
+                response = _helium_answer(post, payload)
             else:
                 response = _read_response(_from_chat(post(payload)))
             verify_helpers.assert_grounding_and_reasoning(response, provider=sys.modules[__name__])
@@ -255,6 +294,9 @@ def parse_response(raw_json: Dict[str, Any]) -> str:
 
 
 def extract_reasoning(raw_json: Dict[str, Any]) -> Optional[str]:
+    if raw_json.get("model") in HELIUM_MODELS:
+        count = (raw_json.get("usageMetadata") or {}).get("thoughtsTokenCount")
+        return f"Gemini thinking tokens: {count}" if count else None
     if _is_claude(raw_json.get("model")):
         return claude.extract_reasoning(raw_json)
     usage = raw_json.get("usage") or {}

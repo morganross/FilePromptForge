@@ -127,10 +127,14 @@ class MeteringEventBuilder:
         
         self.provider = provider.lower()
         self.model = model
-        # The proxy answers Claude models in Anthropic's shape and GPT models in OpenAI's
-        self._answer_shape = (
-            "anthropic" if self.provider == "codexexecapi" and str(model).startswith("claude-") else self.provider
-        )
+        # Parse the endpoint's response format while preserving the subscription
+        # provider for pricing, tool charges and the event's route.
+        self._answer_shape = self.provider
+        if self.provider == "codexexecapi":
+            if str(model).startswith("claude-"):
+                self._answer_shape = "anthropic"
+            elif str(model).startswith("gemini-helium-"):
+                self._answer_shape = "google"
         self.run_id = run_id
         self.phase = phase
         self.user_uuid = user_uuid
@@ -511,7 +515,7 @@ class MeteringEventBuilder:
         LOG.info("[METERING-BUILDER] Extracting metering for provider=%s model=%s", self.provider, self.model)
         
         try:
-            if self.provider == "google":
+            if self._answer_shape == "google":
                 from metering import extract_gemini_metering
                 result = extract_gemini_metering(response, self.model)
                 LOG.debug("[METERING-BUILDER] Gemini extraction complete: tokens=%s", 

@@ -194,7 +194,7 @@ class GeminiMeteringExtractor:
         model_lower = self.model.lower()
         
         # Gemini 3.x and 4 families
-        if any(x in model_lower for x in ["gemini-3", "gemini3", "gemini-4"]):
+        if any(x in model_lower for x in ["gemini-3", "gemini3", "gemini-4", "gemini-helium-"]):
             result = "per_query"
             LOG.info("[METERING-GEMINI] Model %s detected as Gemini 3 or newer, billing_unit=%s", self.model, result)
         else:

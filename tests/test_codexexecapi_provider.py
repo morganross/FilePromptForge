@@ -54,20 +54,65 @@ def test_codexexecapi_supports_the_models_cliproxy_serves(model: str) -> None:
     assert payload["model"] == model
 
 
-def test_astra_high_has_a_distinct_standard_proxy_request(monkeypatch) -> None:
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.3-astra"])
+def test_gpt_high_has_a_distinct_standard_proxy_request(monkeypatch, model) -> None:
     monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317")
     payload, files = provider.build_payload(
         "Research this topic",
-        {"model": "codexexecapi:gpt-6.3-astra", "reasoning_effort": "high"},
+        {"model": f"codexexecapi:{model}", "reasoning_effort": "high"},
     )
     assert files is None
-    assert payload["model"] == "gpt-6.3-astra"
+    assert payload["model"] == model
     assert payload["service_tier"] == "default"
     assert payload["reasoning"] == {"effort": "high"}
     assert payload["tools"] == [{"type": "web_search"}]
     assert provider._resolve_provider_url(payload["model"]) == "http://cliproxy.invalid:8317/v1/responses"
     with pytest.raises(RuntimeError, match="not supported"):
-        provider.build_payload("Research this topic", {"model": "openai:gpt-6.3-astra"})
+        provider.build_payload("Research this topic", {"model": f"openai:{model}"})
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high"])
+def test_helium_subscription_evidence_and_cost(monkeypatch, level):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(provider.__file__).resolve().parents[2]))
+    from metering.event_builder import MeteringEventBuilder
+    model = "gemini-helium-" + level
+    monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317/v1")
+    payload, _ = provider.build_payload("Use Google Search", {"model": model, "max_tokens": 120000})
+    assert payload["generationConfig"]["maxOutputTokens"] == 120000
+    assert provider._resolve_provider_url(model) == f"http://cliproxy.invalid:8317/v1beta/models/{model}:generateContent"
+    result = {
+        "modelVersion": "gemini-4-helium",
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [{"thought": True, "text": "excluded"}, {"text": "first "}, {"text": "second"}]},
+            "groundingMetadata": {"webSearchQueries": ["query"], "groundingChunks": [{"web": {"uri": "https://example.org"}}]},
+        }],
+        "usageMetadata": {"promptTokenCount": 250, "candidatesTokenCount": 92, "thoughtsTokenCount": 718, "totalTokenCount": 1060},
+    }
+
+    def post(body):
+        assert "model" not in body and body["tools"] == [{"google_search": {}}]
+        return result
+
+    answer = provider._helium_answer(post, payload)
+    assert provider.parse_response(answer) == "first second"
+    assert "718" in provider.extract_reasoning(answer)
+    builder = MeteringEventBuilder(provider="codexexecapi", model=model, run_id="run-1")
+    builder._pricing_data = [{"model": f"codexexecapi/{model}", "input_price_per_million_usd": 1.5,
+                              "output_price_per_million_usd": 7.5, "metadata": {}}]
+    event = builder.build_event(response=answer, latency_ms=12)
+    assert event["provider"] == "codexexecapi" and event["model"] == model
+    assert event["tools"]["web_search"]["query_count"] == 1
+    assert float(event["cost"]["tools"]) == 0
+    assert float(event["cost"]["total"]) == pytest.approx(0.00645)
+    result["candidates"][0]["finishReason"] = "MAX_TOKENS"
+    with pytest.raises(RuntimeError, match="did not complete"):
+        provider._helium_answer(post, payload)
+    result["candidates"][0].update(finishReason="STOP", groundingMetadata={})
+    with pytest.raises(RuntimeError, match="no Google Search"):
+        provider._helium_answer(post, payload)
 
 
 def test_codexexecapi_still_refuses_a_model_it_does_not_list() -> None:
@@ -273,6 +318,15 @@ def _run_claude(monkeypatch, *answers: dict, cfg: dict | None = None) -> tuple[d
         "", payload, {**(headers or {}), "Authorization": "Bearer token"}, _Checks(), timeout=5
     )
     return answer, sent
+
+
+def test_sonnet_judgment_uses_proxy_messages(monkeypatch) -> None:
+    response = {**_haiku_answer(), "model": "claude-sonnet-5-5"}
+    answer, (sent,) = _run_claude(monkeypatch, response, cfg={"model": "codexexecapi:claude-sonnet-5-5", "json": True})
+    assert sent["url"] == "http://cliproxy.invalid:8317/v1/messages"
+    assert sent["model"] == "claude-sonnet-5-5"
+    assert "service_tier" not in sent
+    assert provider.parse_response(answer)
 
 
 def test_claude_uses_the_proxys_messages_address_with_search_and_thinking(monkeypatch) -> None:
