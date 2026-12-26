@@ -54,6 +54,22 @@ def test_codexexecapi_supports_the_models_cliproxy_serves(model: str) -> None:
     assert payload["model"] == model
 
 
+def test_astra_high_has_a_distinct_standard_proxy_request(monkeypatch) -> None:
+    monkeypatch.setenv("CODEX_EXEC_API_URL", "http://cliproxy.invalid:8317")
+    payload, files = provider.build_payload(
+        "Research this topic",
+        {"model": "codexexecapi:gpt-6.3-astra", "reasoning_effort": "high"},
+    )
+    assert files is None
+    assert payload["model"] == "gpt-6.3-astra"
+    assert payload["service_tier"] == "default"
+    assert payload["reasoning"] == {"effort": "high"}
+    assert payload["tools"] == [{"type": "web_search"}]
+    assert provider._resolve_provider_url(payload["model"]) == "http://cliproxy.invalid:8317/v1/responses"
+    with pytest.raises(RuntimeError, match="not supported"):
+        provider.build_payload("Research this topic", {"model": "openai:gpt-6.3-astra"})
+
+
 def test_codexexecapi_still_refuses_a_model_it_does_not_list() -> None:
     with pytest.raises(RuntimeError, match="is not supported"):
         provider.build_payload("Research this topic", {"model": "gpt-4o"})

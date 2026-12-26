@@ -36,6 +36,7 @@ SUPPORTED_MODELS = {
     "gpt-5.6-terra",
     "gpt-5.6-luna",
     "gpt-6-luna",
+    "gpt-6.3-astra",
     "grok-4.7-high",
 }
 
@@ -137,6 +138,7 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
         "tools": [{"type": "web_search"}],
         "tool_choice": "auto",
         "reasoning": {"effort": reasoning_effort},
+        "service_tier": "default",
         "store": False,
         "stream": False,
     }
