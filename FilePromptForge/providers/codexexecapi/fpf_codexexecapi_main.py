@@ -126,11 +126,15 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
         # CLIProxyAPI's exact model name selects the thinking level. Its Gemini
         # endpoint preserves search evidence and reports thinking separately.
         config = {"thinkingConfig": {"includeThoughts": True}}
-        limit = cfg.get("max_output_tokens") or cfg.get("max_tokens")
+        limit = cfg.get("max_completion_tokens") or cfg.get("max_output_tokens") or cfg.get("max_tokens")
         if limit is not None:
             config["maxOutputTokens"] = int(limit)
         return {
             "model": model_to_use,
+            "systemInstruction": {"parts": [{"text": (
+                "Use Google Search before writing the answer, even when the input includes links. "
+                "Verify claims against the search results. Keep the requested format and length."
+            )}]},
             "contents": [{"role": "user", "parts": [{"text": final_prompt}]}],
             "tools": [{"google_search": {}}],
             "generationConfig": config,

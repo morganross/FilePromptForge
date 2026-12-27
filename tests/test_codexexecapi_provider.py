@@ -71,6 +71,18 @@ def test_gpt_high_has_a_distinct_standard_proxy_request(monkeypatch, model) -> N
         provider.build_payload("Research this topic", {"model": f"openai:{model}"})
 
 
+@pytest.mark.parametrize(("level", "cap"), [("low", 16000), ("medium", 16000), ("high", 120000)])
+def test_helium_honours_the_website_completion_limit_and_requires_search(level, cap):
+    prompt = "Review the supplied brief."
+    payload, _ = provider.build_payload(
+        prompt, {"model": "codexexecapi:gemini-helium-" + level, "max_completion_tokens": cap, "max_tokens": 123},
+    )
+    assert payload["generationConfig"]["maxOutputTokens"] == cap
+    assert payload["tools"] == [{"google_search": {}}]
+    assert "Google Search" in payload["systemInstruction"]["parts"][0]["text"]
+    assert payload["contents"][0]["parts"][0]["text"] == prompt
+
+
 @pytest.mark.parametrize("level", ["low", "medium", "high"])
 def test_helium_subscription_evidence_and_cost(monkeypatch, level):
     from pathlib import Path
