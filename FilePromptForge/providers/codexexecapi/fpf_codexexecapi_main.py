@@ -136,7 +136,8 @@ def build_payload(prompt: str, cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Opt
                 "Verify claims against the search results. Keep the requested format and length."
             )}]},
             "contents": [{"role": "user", "parts": [{"text": final_prompt}]}],
-            "tools": [{"google_search": {}}],
+            # Use the Gemini REST spelling on CLIProxyAPI for Helium.
+            "tools": [{"googleSearch": {}}],
             "generationConfig": config,
         }, None
 

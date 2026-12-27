@@ -78,7 +78,7 @@ def test_helium_honours_the_website_completion_limit_and_requires_search(level, 
         prompt, {"model": "codexexecapi:gemini-helium-" + level, "max_completion_tokens": cap, "max_tokens": 123},
     )
     assert payload["generationConfig"]["maxOutputTokens"] == cap
-    assert payload["tools"] == [{"google_search": {}}]
+    assert payload["tools"] == [{"googleSearch": {}}]
     assert "Google Search" in payload["systemInstruction"]["parts"][0]["text"]
     assert payload["contents"][0]["parts"][0]["text"] == prompt
 
@@ -105,7 +105,7 @@ def test_helium_subscription_evidence_and_cost(monkeypatch, level):
     }
 
     def post(body):
-        assert "model" not in body and body["tools"] == [{"google_search": {}}]
+        assert "model" not in body and body["tools"] == [{"googleSearch": {}}]
         return result
 
     answer = provider._helium_answer(post, payload)
