@@ -332,6 +332,19 @@ def _run_claude(monkeypatch, *answers: dict, cfg: dict | None = None) -> tuple[d
     return answer, sent
 
 
+def test_opus_report_searches_opens_pages_and_keeps_its_effort(monkeypatch) -> None:
+    response = {**_haiku_answer(), "model": "claude-opus-5-6"}
+    _, (sent,) = _run_claude(monkeypatch, response, cfg={
+        "model": "codexexecapi:claude-opus-5-6", "max_tokens": 120000, "temperature": 0.4, "reasoning": {"effort": "high"},
+    })
+    assert sent["url"] == "http://cliproxy.invalid:8317/v1/messages"
+    assert sent["model"] == "claude-opus-5-6"
+    assert sent["output_config"] == {"effort": "high"}
+    assert sent["thinking"]["type"] == "adaptive" and sent["tool_choice"] == {"type": "auto"}
+    assert [tool["name"] for tool in sent["tools"]] == ["web_search", "web_fetch"]
+    assert "temperature" not in sent
+
+
 def test_sonnet_judgment_uses_proxy_messages(monkeypatch) -> None:
     response = {**_haiku_answer(), "model": "claude-sonnet-5-5"}
     answer, (sent,) = _run_claude(monkeypatch, response, cfg={"model": "codexexecapi:claude-sonnet-5-5", "json": True})

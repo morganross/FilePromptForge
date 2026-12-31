@@ -33,6 +33,7 @@ HELIUM_MODELS = {"gemini-helium-low", "gemini-helium-medium", "gemini-helium-hig
 # to api.openai.com).
 SUPPORTED_MODELS = {
     "claude-haiku-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-5-5",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
